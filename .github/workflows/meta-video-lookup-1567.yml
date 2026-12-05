@@ -1,40 +1,18 @@
-name: Verify newly uploaded account videos for offer 1567
+name: Remove completed temporary video lookup logs
 on:
   push:
     branches: [codex/meta-video-lookup-20261116]
     paths: [.github/workflows/meta-video-lookup-1567.yml]
 permissions: {}
 jobs:
-  lookup:
+  cleanup:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    permissions:
+      actions: write
     steps:
-      - name: Read account video names and processing status
+      - name: Delete the two temporary logs
         env:
-          META_ACCESS_TOKEN: ${{ secrets.FB_SCALER_ACCESS_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python - <<'PY'
-          import os,json,subprocess
-          from urllib.request import Request,urlopen
-          from urllib.parse import urlencode
-          def read(path,params):
-              req=Request("https://graph.facebook.com/v25.0/"+path+"?"+urlencode(params),headers={"Authorization":"Bearer "+os.environ["META_ACCESS_TOKEN"]})
-              with urlopen(req,timeout=15) as r:
-                  return json.load(r)
-          wanted=["1527-2026-12-01_meta-1733531521705439_59-сек","1527-2026-12-01_meta-3708123872683485_51-сек"]
-          found={}
-          q={"fields":"id,title,created_time","limit":100}
-          for _ in range(40):
-              data=read("act_1732457457319086/advideos",q)
-              for row in data["data"]:
-                  for name in wanted:
-                      if (row.get("title") or "").removesuffix(".mp4")==name and (name not in found or row["created_time"]>found[name]["created_time"]):
-                          found[name]=row
-              p=data.get("paging",{})
-              if not p.get("next"): break
-              q["after"]=p["cursors"]["after"]
-          if len(found)!=2: raise SystemExit("Two exact matches required")
-          ids=[found[n]["id"] for n in wanted]
-          if any(read(i,{"fields":"status"}).get("status",{}).get("video_status")!="ready" for i in ids): raise SystemExit("Video processing pending")
-          subprocess.run(["node","-e","const c=require('crypto');console.log('VIDEO_IDS '+c.publicEncrypt({key:c.createPublicKey({key:Buffer.from(process.argv[1],'base64'),format:'der',type:'spki'}),oaepHash:'sha256'},require('fs').readFileSync(0)).toString('base64'))","MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnGjCP4GwbJLxViYddSqmHC486RlTWl1FJowb1IGYSjVuwBWFvYA0wYNv3LsRnJaeLgpmjfuskJThntkLNwMYg7TsOeceZWzqo2sl0SBLswRZpHj9UUn56FDY/Z83+I05rlZN7PACW7PgFjbtJ/Z+VjLsygo2Tj3j3uwX41kD4uh0Phcl6MtkcOqgmZIkUJTBV2yNEunTrkP+G6bxfDJ0XfTs4VPtaFfwm2hqriW8y58BM/r2zYO8l12u4qRwijSYF+rYFB7681YLHg3ja2x0v6Aa7gHy0lSfOArsha8U2Q0pTgWi5O1PToVGtjESo3ea5B5RSSXymlnlGp2iY+4UHwIDAQAB"],input=",".join(ids).encode(),check=True)
-          PY
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/47531278518/logs" --silent
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/47531340943/logs" --silent
