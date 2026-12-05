@@ -112,7 +112,20 @@ jobs:
                   out[k] = [item for item in out[k] if item]
               cta = asset.get("call_to_action_types") or []
               if not all(out.values()) or not cta:
-                  return None
+                  details = node(creative_id, "body,title,call_to_action_type,link_url")
+                  data = story.get("video_data") or story.get("link_data") or {}
+                  button = data.get("call_to_action") or {}
+                  link = (button.get("value") or {}).get("link") or data.get("link") or details.get("link_url")
+                  for key, value in (("bodies", data.get("message") or details.get("body")), ("titles", data.get("title") or data.get("name") or details.get("title")), ("descriptions",data.get("link_description") or data.get("description"))):
+                      if not out[key] and value:
+                          out[key] = [{"text": value}]
+                  if not out["link_urls"] and link:
+                      out["link_urls"] = [{"website_url": link}]
+                  if not cta:
+                      cta = [button.get("type") or details.get("call_to_action_type")]
+                  if not out["link_urls"] or not cta[0]:
+                      return None
+                  out = {key:value for key,value in out.items() if value}
               out.update({
                   "ad_formats": ["SINGLE_VIDEO"],
                   "optimization_type": "PLACEMENT",
