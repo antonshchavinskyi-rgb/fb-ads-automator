@@ -7,76 +7,236 @@ permissions: {}
 jobs:
   lookup:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 100
     steps:
       - name: Read account video names and processing status
         env:
           META_ACCESS_TOKEN: ${{ secrets.FB_SCALER_ACCESS_TOKEN }}
         run: |
           python - <<'PY'
+          
+          import hashlib
           import json
           import os
+          import time
+          from datetime import datetime, timezone
           from urllib.error import HTTPError
           from urllib.parse import urlencode
           from urllib.request import Request, urlopen
-
-          token = os.environ["META_ACCESS_TOKEN"]
+          
           account = "act_1732457457319086"
-          markers = [
-              ("1121570050694411", "53s"),
-              ("1521290343162951", "154s"),
-              ("1635063941431588", "61s-a"),
-              ("1642160670297957", "41s"),
-              ("1766520411070794", "155s"),
-              ("1785101992719160", "45s"),
-              ("1837989767473642", "66s"),
-              ("1934340758012535", "46s"),
-              ("1552400246633057", "61s-b"),
-          ]
           graph = "https://graph.facebook.com/v25.0/"
-          def read(path, **params):
-              request = Request(graph + path + "?" + urlencode(params), headers={
-                  "Authorization": f"Bearer {token}",
-              })
+          token = os.environ["META_ACCESS_TOKEN"]
+          start = datetime.fromisoformat("2026-12-06T05:20:00+01:00")
+          budget, bid = "18000", "5500"
+          strategy = "LOWEST_COST_WITH_BID_CAP"
+          campaign_fields = "id,objective,configured_status,daily_budget,lifetime_budget"
+          group_fields = "id,name,campaign_id,configured_status,start_time,daily_budget,bid_amount,bid_strategy,source_adset_id"
+          source_group_fields = "id,name,campaign_id,targeting,promoted_object,optimization_goal,billing_event,attribution_spec"
+          ad_fields = "id,name,adset_id,configured_status,effective_status,creative{id,effective_object_story_id}"
+          
+          class MetaError(Exception):
+              pass
+          
+          def graph_call(path, query=None, form=None):
+              url = graph + path + ("?" + urlencode(query) if query else "")
+              payload = None if form is None else urlencode(form).encode("utf-8")
+              req = Request(url, data=payload, headers={"Authorization": "Bearer " + token})
               try:
-                  with urlopen(request, timeout=12) as response:
-                      return json.load(response)
-              except HTTPError as error:
-                  detail = json.load(error).get("error", {})
-                  return {"failure": f"HTTP={error.code} code={detail.get('code')} subcode={detail.get('error_subcode')}"}
-
-          identity = read("me", fields="id,name")
-          print(f"PROBE scaler_identity_matches={identity.get('id') == '61593290271041' or identity.get('name') == 'for_scaler'}", flush=True)
-          query = {"fields": "id,title,created_time", "limit": 100}
-          count = named = recent = 0
-          matches = {}
-          complete = False
-          for _ in range(40):
-              result = read(account + "/advideos", **query)
-              if "failure" in result:
-                  raise SystemExit("Account video list failed: " + result["failure"])
-              for row in result.get("data", []):
-                  title = row.get("title") or ""
-                  count += 1
-                  named += bool(title)
-                  recent += (row.get("created_time") or "").startswith("2026-11-16")
-                  for marker, label in markers:
-                      if marker in title and (label not in matches or (row.get("created_time") or "") > (matches[label].get("created_time") or "")):
-                          matches[label] = row
-              paging = result.get("paging", {})
-              after = paging.get("cursors", {}).get("after")
-              if not paging.get("next"):
-                  complete = True
-                  break
-              if not after or after == query.get("after"):
-                  break
-              query["after"] = after
-          print(f"PROBE checked={count} named={named} created_today={recent} matched={len(matches)} complete={complete}", flush=True)
-          for _, label in markers:
-              if label not in matches:
-                  print(f"PROBE clip={label} found=False", flush=True)
-                  continue
-              result = read(matches[label]["id"], fields="status")
-              status = result.get("status", {}).get("video_status", "unverified")
-              print(f"PROBE clip={label} found=True status={status}", flush=True)
+                  with urlopen(req, timeout=20) as r:
+                      return json.load(r)
+              except HTTPError as e:
+                  try:
+                      data = json.load(e).get("error") or {}
+                      code = int(data.get("code") or 0)
+                      sub = int(data.get("error_subcode") or 0)
+                  except (ValueError, TypeError, AttributeError):
+                      code, sub = 0, 0
+                  raise MetaError(f"{e.code}_{code}_{sub}") from None
+          
+          def digest(value):
+              return hashlib.sha256(str(value).encode("ascii")).hexdigest()
+          
+          def paged(path, fields, wanted=None, max_pages=40):
+              saved = {}
+              query = {"fields": fields, "limit": 100}
+              for _ in range(max_pages):
+                  reply = graph_call(path, query)
+                  for row in reply.get("data", []):
+                      key = digest(row["id"])
+                      if wanted is None or key in wanted:
+                          saved[key] = row
+                  if wanted is not None and set(saved) == wanted:
+                      return saved
+                  paging = reply.get("paging", {})
+                  cursor = paging.get("cursors", {}).get("after")
+                  if not paging.get("next"):
+                      return saved
+                  if not cursor or cursor == query.get("after"):
+                      raise MetaError("PAGINATION_STALLED")
+                  query["after"] = cursor
+              if wanted is None:
+                  raise MetaError("PAGINATION_INCOMPLETE")
+              return saved
+          
+          def node(identifier, fields):
+              return graph_call(str(identifier), {"fields": fields})
+          
+          def ad_post(ad):
+              return (ad.get("creative") or {}).get("effective_object_story_id")
+          
+          def verify_group(value, destination, expected_status="PAUSED"):
+              return (
+                  str(value.get("campaign_id")) == destination
+                  and value.get("configured_status") == expected_status
+                  and str(value.get("daily_budget")) == budget
+                  and str(value.get("bid_amount")) == bid
+                  and value.get("bid_strategy") == strategy
+                  and bool(value.get("start_time"))
+                  and datetime.fromisoformat(value["start_time"]) == start
+              )
+          
+          def assets_from_source(creative_id, post_id, file_id, name):
+              fields = "asset_feed_spec,object_story_spec,url_tags"
+              source = node(creative_id, fields)
+              asset = source.get("asset_feed_spec") or {}
+              story = source.get("object_story_spec") or {}
+              page_id = story.get("page_id") or str(post_id).partition("_")[0]
+              if not str(page_id).isdecimal():
+                  return None
+              allowed = {"bodies": ("text",), "titles": ("text",), "descriptions": ("text",),
+                         "link_urls": ("website_url", "display_url")}
+              out = {}
+              for k, keys in allowed.items():
+                  out[k] = [{p: item[p] for p in keys if item.get(p)} for item in asset.get(k, [])]
+                  out[k] = [item for item in out[k] if item]
+              cta = asset.get("call_to_action_types") or []
+              if not all(out.values()) or not cta:
+                  return None
+              out.update({
+                  "ad_formats": ["SINGLE_VIDEO"],
+                  "optimization_type": "PLACEMENT",
+                  "call_to_action_types": cta,
+                  "videos": [{"video_id": int(file_id), "adlabels": [{"name": "facebook_feed"}, {"name": "facebook_story_reels"}]}],
+                  "asset_customization_rules": [
+                      {"customization_spec": {"publisher_platforms": ["facebook"], "facebook_positions": ["feed", "marketplace", "profile_feed"]}, "video_label": {"name": "facebook_feed"}, "priority": 1},
+                      {"customization_spec": {"publisher_platforms": ["facebook"], "facebook_positions": ["story", "facebook_reels"]}, "video_label": {"name": "facebook_story_reels"}, "priority": 2},
+                  ],
+              })
+              names = ("ads_with_benefits", "advantage_plus_creative", "enhance_cta", "inline_comment",
+                       "product_extensions", "video_auto_crop", "video_filtering", "video_uncrop",
+                       "creative_stickers", "reveal_details_over_time", "show_summary",
+                       "show_destination_blurbs", "text_translation")
+              features = {k: {"enroll_status": "OPT_OUT"} for k in names}
+              features["text_optimizations"] = {"enroll_status": "OPT_OUT", "customizations": {"text_extraction": {"enroll_status": "OPT_OUT"}}}
+              result = {
+                  "name": name + " — окремий пост",
+                  "object_story_spec": {"page_id": str(page_id)},
+                  "asset_feed_spec": out,
+                  "contextual_multi_ads": {"enroll_status": "OPT_OUT"},
+                  "degrees_of_freedom_spec": {"creative_features_spec": features},
+              }
+              if source.get("url_tags"):
+                  result["url_tags"] = source["url_tags"]
+              return result
+          
+          
+          scope = ["cacafbfc0bb9eedd41494d5728295ffd64e5b6f50dc4bf6beb22805a916f59c9","dad49a9106d95102f9b68f2111f3384acf211e3ac3408005eeb13087c1ea5595","5608587b71f0113f542e830df22b6c5d6f55be675f199e6e4734b747d152eb86","f0900023c0e08a203b2d7df7820906489ee0fba163f7bb77835ca138ffebc670","6300ea08b588a74cbaabfbabae85cc13e39b5adea3a0323fb94b4161f1c5a721","4d364f0006cec8a1d47b88ae9292e734cd8946853c8e6ba66e351fe179c9b7e6"]
+          def recover(op):
+              for attempt in range(9):
+                  try:
+                      return op()
+                  except MetaError as err:
+                      if str(err).split("_")[1:2] not in (["17"],["4"],["80004"],["613"]) and not str(err).startswith("429_"):
+                          raise
+                      if attempt == 8 or (start-datetime.now(timezone.utc)).total_seconds()<330:
+                          raise
+                      print("META_COOLDOWN",flush=True)
+                      time.sleep(300)
+          
+          def groups_for(cid):
+              return list(paged(cid+"/adsets",group_fields).values())
+          
+          def build(cid,source,original,video,short,label):
+              expected = None
+              pairs=[]
+              for n in range(1,10):
+                  name=f"снігоприбирач{short} / фб моб воп {label} {n:02d}"
+                  staged=" — "+short+"-"+str(n)
+                  def group():
+                      rows=[g for g in groups_for(cid) if g["name"] in (name,source["name"]+staged)]
+                      if len(rows)>1: raise MetaError("DUPLICATE_GROUP")
+                      if rows: return str(rows[0]["id"])
+                      return str(graph_call(str(source["id"])+"/copies",form={"campaign_id":cid,"deep_copy":"false","status_option":"PAUSED","start_time":str(int(start.timestamp())),"rename_options":json.dumps({"rename_strategy":"ONLY_TOP_LEVEL_RENAME","rename_suffix":staged})})["copied_adset_id"])
+                  gid=recover(group)
+                  g=recover(lambda:node(gid,group_fields))
+                  if not verify_group(g,cid) or g["name"]!=name:
+                      recover(lambda:graph_call(gid,form={"name":name,"start_time":start.isoformat(),"daily_budget":budget,"bid_amount":bid,"bid_strategy":strategy}))
+                      for _ in range(7):
+                          g=recover(lambda:node(gid,group_fields))
+                          if verify_group(g,cid) and g["name"]==name: break
+                          time.sleep(2)
+                  if not verify_group(g,cid) or g["name"]!=name: raise MetaError("GROUP_NOT_VERIFIED")
+                  if n==1:
+                      fresh=recover(lambda:assets_from_source(original["creative"]["id"],ad_post(original),video,name))
+                      if not fresh: raise MetaError("SOURCE_CREATIVE_NOT_SUPPORTED")
+                  else:
+                      fresh={"creative_id":expected["id"]}
+                  def ad_id():
+                      rows=list(paged(gid+"/ads",ad_fields).values())
+                      if len(rows)>1: raise MetaError("DUPLICATE_AD")
+                      if rows: return str(rows[0]["id"])
+                      return str(graph_call(account+"/ads",form={"name":name,"adset_id":gid,"creative":json.dumps(fresh),"status":"PAUSED"})["id"])
+                  aid=recover(ad_id)
+                  for _ in range(8):
+                      ad=recover(lambda:node(aid,ad_fields))
+                      if ad_post(ad): break
+                      time.sleep(2)
+                  if not ad_post(ad) or str(ad.get("adset_id"))!=gid or ad.get("configured_status")!="PAUSED": raise MetaError("AD_NOT_VERIFIED")
+                  if n==1:
+                      expected=ad["creative"]
+                      if ad_post(ad)==ad_post(original): raise MetaError("OLD_POST_REUSED")
+                  elif ad_post(ad)!=expected["effective_object_story_id"]: raise MetaError("POST_MISMATCH")
+                  pairs.append((gid,aid))
+                  print(f"VERIFIED {label} {short} {n}/9",flush=True)
+              return pairs
+          
+          try:
+              if datetime.now(timezone.utc)>=start: raise MetaError("START_PASSED")
+              sources=recover(lambda:paged(account+"/adsets",group_fields,{scope[0],scope[2]}))
+              campaigns=recover(lambda:paged(account+"/campaigns",campaign_fields,{scope[1],scope[3]}))
+              videos=recover(lambda:paged(account+"/advideos","id,title",{scope[4],scope[5]}))
+              verify=[]
+              for idx,label in enumerate(("кос","бід")):
+                  source=sources[scope[2*idx]]
+                  campaign=campaigns[scope[2*idx+1]]
+                  cid=str(campaign["id"])
+                  budget,bid,strategy=str(source["daily_budget"]),str(source["bid_amount"]),source["bid_strategy"]
+                  if (budget,bid,strategy)!= (("10300","4200","COST_CAP") if idx==0 else ("18000","6500","LOWEST_COST_WITH_BID_CAP")): raise MetaError("SOURCE_SETTINGS_CHANGED")
+                  if campaign["configured_status"]!="PAUSED" or campaign["objective"]!="OUTCOME_LEADS": raise MetaError("BAD_CAMPAIGN")
+                  originals=list(recover(lambda:paged(str(source["id"])+"/ads",ad_fields)).values())
+                  originals=[x for x in originals if ad_post(x) and (x.get("creative") or {}).get("id")]
+                  if len(originals)!=1: raise MetaError("AMBIGUOUS_SOURCE_AD")
+                  pairs=[]
+                  for i,short in enumerate(("5439","3485")):
+                      pairs.extend(build(cid,source,originals[0],str(videos[scope[4+i]]["id"]),short,label))
+                  if len(recover(lambda:groups_for(cid)))!=18: raise MetaError("WRONG_GROUP_COUNT")
+                  verify.append((cid,pairs))
+              for cid,pairs in verify:
+                  for gid,aid in pairs:
+                      for ident in (aid,gid):
+                          recover(lambda:graph_call(ident,form={"status":"ACTIVE"}))
+                          for _ in range(6):
+                              if recover(lambda:node(ident,"configured_status")).get("configured_status")=="ACTIVE":break
+                              time.sleep(2)
+                          else: raise MetaError("STATUS_NOT_ACTIVE")
+              if datetime.now(timezone.utc)>=start: raise MetaError("START_PASSED")
+              for cid,_ in verify:
+                  recover(lambda:graph_call(cid,form={"status":"ACTIVE"}))
+                  if recover(lambda:node(cid,"configured_status")).get("configured_status")!="ACTIVE": raise MetaError("CAMPAIGN_NOT_ACTIVE")
+              print("DONE campaigns=2 groups=36 ads=36 time=05:20_Warsaw",flush=True)
+          except MetaError as err:
+              raise SystemExit("STOP "+str(err))
+          except Exception:
+              raise SystemExit("STOP unexpected_response")
           PY
