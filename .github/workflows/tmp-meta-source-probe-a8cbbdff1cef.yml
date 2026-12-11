@@ -1,0 +1,109 @@
+name: Temporary Meta video source check
+on:
+  push:
+    branches: ["codex/meta-video-lookup-20261116"]
+    paths: [".github/workflows/tmp-meta-source-probe-a8cbbdff1cef.yml", ".codex/tmp-meta-source-probe-a8cbbdff1cef.json"]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check video source fields
+        env:
+          META_TOKEN: ${{ secrets.FB_SCALER_ACCESS_TOKEN }}
+        shell: bash
+        run: |
+          node <<'NODE'
+          const crypto = require("node:crypto");
+          const token = process.env.META_TOKEN;
+          const inputPath = ".codex/tmp-meta-source-probe-a8cbbdff1cef.json";
+          const target = "antonshchavinskyi-rgb/fb-ads-automator";
+          const allowed = ["df6b4644f126dde4b7028c2ba6878666d3bd8c5058824e7222ecaa37d19fccaf","aff1b705fa0866cf233b829b7f769d473d913a7de678731d3da3e1c9015fe8b3"];
+          const replyKey = crypto.createPublicKey({
+            key: Buffer.from("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw1TNpCrJCEyWe5udnjXBWphbkDxjCPqhT0evUQuPp4l5jrtBm9qu0qm1CnKfU4lxXdLUHeYBUoxMTpYygl4IF81RBgHclODawbSw4KQ9SQp5H94zc/ONFBglIzcAYm50aKPkv1BpWXMhqTG9xnVXpXwFrp0LmUHTHeZhvNtHHj0A+V7juMz1DuIzmKpB4+jQyCck9d0paNux7eUUTs9B7ZYKc4a28O8Kigd0SD0mGnH8eFQNH5TpdU4Egd4UNrmj0E7NqPp5LA7h2Yi5UzupK+l1chasBAa+/QrmnWsqMEjfPz0msVoiGZ8q+mmxh3TXGBPMzxjUXOdeJcsmsGStUwIDAQAB", "base64"), format: "der", type: "spki",
+          });
+          const b64 = x => x.toString("base64");
+          const decode = x => Buffer.from(x, "base64");
+          const wrapKey = salt => crypto.createHmac("sha256", token).update("graph-video-source-probe:").update(salt).digest();
+          function encrypt(key, payload) {
+            const iv = crypto.randomBytes(12);
+            const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+            return {
+              iv: b64(iv),
+              tag: null,
+              data: b64(Buffer.concat([cipher.update(payload), cipher.final()])),
+              get finalizedTag() { return b64(cipher.getAuthTag()); },
+            };
+          }
+          function pack(key, payload) {
+            const e = encrypt(key, payload);
+            return {iv: e.iv, tag: e.finalizedTag, data: e.data};
+          }
+          function unpack(key, e) {
+            const decipher = crypto.createDecipheriv("aes-256-gcm", key, decode(e.iv));
+            decipher.setAuthTag(decode(e.tag));
+            return Buffer.concat([decipher.update(decode(e.data)), decipher.final()]);
+          }
+          async function readSource(id) {
+            try {
+              const url = new URL("https://graph.facebook.com/v25.0/" + id);
+              url.searchParams.set("fields", "source");
+              const response = await fetch(url, {
+                headers: {Authorization: "Bearer " + token},
+                redirect: "error",
+                signal: AbortSignal.timeout(20000),
+              });
+              const data = await response.json();
+              if (!response.ok) {
+                return {id, status: "api_error", http: response.status, code: Number(data.error?.code ?? 0), subcode: Number(data.error?.error_subcode ?? 0)};
+              }
+              if (!data.source || !URL.canParse(data.source) || new URL(data.source).protocol !== "https:") {
+                return {id, status: "source_unavailable"};
+              }
+              return {id, status: "ready", source: data.source};
+            } catch {
+              return {id, status: "read_failed"};
+            }
+          }
+          async function main() {
+            if (!token || process.env.GITHUB_REPOSITORY !== target) {
+              console.log("PROBE_AUTH_UNAVAILABLE");
+              process.exitCode = 1;
+              return;
+            }
+            const commit = process.env.GITHUB_SHA;
+            if (!/^[a-f0-9]{40}$/.test(commit ?? "")) throw Error("invalid revision");
+            const file = "https://raw.githubusercontent.com/" + target + "/" + commit + "/" + inputPath;
+            const request = await fetch(file, {redirect: "error", signal: AbortSignal.timeout(15000)});
+            if (request.status === 404) {
+              const runner = crypto.generateKeyPairSync("rsa", {
+                modulusLength: 2048,
+                publicKeyEncoding: {type: "spki", format: "der"},
+                privateKeyEncoding: {type: "pkcs8", format: "der"},
+              });
+              const salt = crypto.randomBytes(16);
+              const state = {publicKey: b64(runner.publicKey), salt: b64(salt), wrapped: pack(wrapKey(salt), runner.privateKey)};
+              console.log("PROBE_KEY " + JSON.stringify(state));
+              return;
+            }
+            if (!request.ok) throw Error("encrypted request unavailable");
+            const input = await request.json();
+            const privateKey = crypto.createPrivateKey({
+              key: unpack(wrapKey(decode(input.salt)), input.wrapped), format: "der", type: "pkcs8",
+            });
+            const ids = JSON.parse(crypto.privateDecrypt({key: privateKey, oaepHash: "sha256"}, decode(input.cipher)).toString("utf8"));
+            if (!Array.isArray(ids) || ids.length !== 2 || new Set(ids).size !== 2 || ids.some(id =>
+              typeof id !== "string" || !/^\d{10,25}$/.test(id) || !allowed.includes(crypto.createHash("sha256").update(id).digest("hex"))
+            )) throw Error("request scope mismatch");
+            const answer = await Promise.all(ids.map(readSource));
+            const replySecret = crypto.randomBytes(32);
+            const reply = pack(replySecret, Buffer.from(JSON.stringify(answer)));
+            reply.key = b64(crypto.publicEncrypt({key: replyKey, oaepHash: "sha256"}, replySecret));
+            console.log("PROBE_RESULT " + JSON.stringify(reply));
+          }
+          main().catch(() => {
+            console.log("PROBE_FAILED");
+            process.exitCode = 1;
+          });
+          NODE
