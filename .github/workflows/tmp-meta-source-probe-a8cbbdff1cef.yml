@@ -42,26 +42,49 @@ jobs:
             decipher.setAuthTag(decode(e.tag));
             return Buffer.concat([decipher.update(decode(e.data)), decipher.final()]);
           }
-          async function readSource(id) {
+          const adScope = ["826ca590893e98c80100759255dbdd12cef9489584d9652f18864ba5f88fa2f1","dbde38b96d3785902218208b8f68aacc65778f43d092d17c4e6365e887f39d07"];
+          async function readNode(path, fields) {
             try {
-              const url = new URL("https://graph.facebook.com/v25.0/" + id);
-              url.searchParams.set("fields", "source");
+              const url = new URL("https://graph.facebook.com/v25.0/" + path);
+              url.searchParams.set("fields", fields);
               const response = await fetch(url, {
                 headers: {Authorization: "Bearer " + token},
                 redirect: "error",
-                signal: AbortSignal.timeout(20000),
+                signal: AbortSignal.timeout(15000),
               });
               const data = await response.json();
               if (!response.ok) {
-                return {id, status: "api_error", http: response.status, code: Number(data.error?.code ?? 0), subcode: Number(data.error?.error_subcode ?? 0)};
+                return {error: {status: "api_error", http: response.status, code: Number(data.error?.code ?? 0), subcode: Number(data.error?.error_subcode ?? 0)}};
               }
-              if (!data.source || !URL.canParse(data.source) || new URL(data.source).protocol !== "https:") {
-                return {id, status: "source_unavailable"};
-              }
-              return {id, status: "ready", source: data.source};
+              return {data};
             } catch {
-              return {id, status: "read_failed"};
+              return {error: {status: "read_failed"}};
             }
+          }
+          function sourceUrl(input) {
+            if (typeof input !== "string" || !URL.canParse(input)) return null;
+            const u = new URL(input);
+            return u.protocol === "https:" && [".fbcdn.net", ".fbsbx.com", ".cdninstagram.com"].some(s => u.hostname.endsWith(s)) ? input : null;
+          }
+          async function readSourceFromAd(id, adId) {
+            const ad = await readNode(adId, "creative{video_id,effective_object_story_id,object_story_spec}");
+            if (ad.error) return {id, stage: "ad", ...ad.error};
+            const creative = ad.data?.creative ?? {};
+            const alternative = String(creative.object_story_spec?.video_data?.video_id ?? creative.video_id ?? "");
+            if (/^\d{10,25}$/.test(alternative) && alternative !== id) {
+              const alternateVideo = await readNode(alternative, "source");
+              const source = sourceUrl(alternateVideo.data?.source);
+              if (source) return {id, stage: "story_video", status: "ready", source};
+            }
+            const story = creative.effective_object_story_id;
+            if (typeof story !== "string" || !/^\d{6,25}_\d{6,25}$/.test(story)) {
+              return {id, stage: "ad", status: "story_unavailable"};
+            }
+            const attachment = await readNode(story + "/attachments", "type,media,target");
+            if (attachment.error) return {id, stage: "post_attachments", ...attachment.error};
+            const media = attachment.data?.data?.find(x => /video/i.test(x.type ?? "") && String(x.target?.id ?? id) === id);
+            const source = sourceUrl(media?.media?.source);
+            return source ? {id, stage: "post_attachments", status: "ready", source} : {id, stage: "post_attachments", status: "source_unavailable"};
           }
           async function main() {
             if (!token || process.env.GITHUB_REPOSITORY !== target) {
@@ -90,14 +113,17 @@ jobs:
               key: unpack(wrapKey(decode(input.salt)), input.wrapped), format: "der", type: "pkcs8",
             });
             const scope = JSON.parse(crypto.privateDecrypt({key: privateKey, oaepHash: "sha256"}, decode(input.cipher)).toString("utf8"));
-          const {ids, replyDigest} = scope;
+          const {ids, adIds, replyDigest} = scope;
           const replyBytes = decode(input.replyPublic);
           if (crypto.createHash("sha256").update(replyBytes).digest("hex") !== replyDigest) throw Error("reply key mismatch");
           const replyKey = crypto.createPublicKey({key: replyBytes, format: "der", type: "spki"});
             if (!Array.isArray(ids) || ids.length !== 2 || new Set(ids).size !== 2 || ids.some(id =>
               typeof id !== "string" || !/^\d{10,25}$/.test(id) || !allowed.includes(crypto.createHash("sha256").update(id).digest("hex"))
             )) throw Error("request scope mismatch");
-            const answer = await Promise.all(ids.map(readSource));
+            if (!Array.isArray(adIds) || adIds.length !== 2 || adIds.some((id,i) =>
+            typeof id !== "string" || !/^\d{10,25}$/.test(id) || adScope[i] !== crypto.createHash("sha256").update(id).digest("hex")
+          )) throw Error("parent ad scope mismatch");
+          const answer = await Promise.all(ids.map((id,i) => readSourceFromAd(id, adIds[i])));
             const replySecret = crypto.randomBytes(32);
             const reply = pack(replySecret, Buffer.from(JSON.stringify(answer)));
             reply.key = b64(crypto.publicEncrypt({key: replyKey, oaepHash: "sha256"}, replySecret));
