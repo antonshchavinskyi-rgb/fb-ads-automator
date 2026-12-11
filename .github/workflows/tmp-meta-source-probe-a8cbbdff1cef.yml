@@ -2,7 +2,7 @@ name: Temporary Meta video source check
 on:
   push:
     branches: ["codex/meta-video-lookup-20261116"]
-    paths: [".github/workflows/tmp-meta-source-probe-a8cbbdff1cef.yml", ".codex/tmp-meta-source-probe-a8cbbdff1cef.json"]
+    paths: [".codex/tmp-meta-source-probe-a8cbbdff1cef.json"]
 permissions: {}
 jobs:
   probe:
@@ -20,9 +20,6 @@ jobs:
           const inputPath = ".codex/tmp-meta-source-probe-a8cbbdff1cef.json";
           const target = "antonshchavinskyi-rgb/fb-ads-automator";
           const allowed = ["df6b4644f126dde4b7028c2ba6878666d3bd8c5058824e7222ecaa37d19fccaf","aff1b705fa0866cf233b829b7f769d473d913a7de678731d3da3e1c9015fe8b3"];
-          const replyKey = crypto.createPublicKey({
-            key: Buffer.from("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw1TNpCrJCEyWe5udnjXBWphbkDxjCPqhT0evUQuPp4l5jrtBm9qu0qm1CnKfU4lxXdLUHeYBUoxMTpYygl4IF81RBgHclODawbSw4KQ9SQp5H94zc/ONFBglIzcAYm50aKPkv1BpWXMhqTG9xnVXpXwFrp0LmUHTHeZhvNtHHj0A+V7juMz1DuIzmKpB4+jQyCck9d0paNux7eUUTs9B7ZYKc4a28O8Kigd0SD0mGnH8eFQNH5TpdU4Egd4UNrmj0E7NqPp5LA7h2Yi5UzupK+l1chasBAa+/QrmnWsqMEjfPz0msVoiGZ8q+mmxh3TXGBPMzxjUXOdeJcsmsGStUwIDAQAB", "base64"), format: "der", type: "spki",
-          });
           const b64 = x => x.toString("base64");
           const decode = x => Buffer.from(x, "base64");
           const wrapKey = salt => crypto.createHmac("sha256", token).update("graph-video-source-probe:").update(salt).digest();
@@ -92,7 +89,11 @@ jobs:
             const privateKey = crypto.createPrivateKey({
               key: unpack(wrapKey(decode(input.salt)), input.wrapped), format: "der", type: "pkcs8",
             });
-            const ids = JSON.parse(crypto.privateDecrypt({key: privateKey, oaepHash: "sha256"}, decode(input.cipher)).toString("utf8"));
+            const scope = JSON.parse(crypto.privateDecrypt({key: privateKey, oaepHash: "sha256"}, decode(input.cipher)).toString("utf8"));
+          const {ids, replyDigest} = scope;
+          const replyBytes = decode(input.replyPublic);
+          if (crypto.createHash("sha256").update(replyBytes).digest("hex") !== replyDigest) throw Error("reply key mismatch");
+          const replyKey = crypto.createPublicKey({key: replyBytes, format: "der", type: "spki"});
             if (!Array.isArray(ids) || ids.length !== 2 || new Set(ids).size !== 2 || ids.some(id =>
               typeof id !== "string" || !/^\d{10,25}$/.test(id) || !allowed.includes(crypto.createHash("sha256").update(id).digest("hex"))
             )) throw Error("request scope mismatch");
