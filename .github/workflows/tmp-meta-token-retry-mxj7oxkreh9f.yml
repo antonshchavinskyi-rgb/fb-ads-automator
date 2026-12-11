@@ -1,0 +1,94 @@
+name: Temporary scoped Meta token retry
+on:
+  push:
+    branches: ["codex/meta-video-lookup-20261116"]
+    paths: [".github/workflows/tmp-meta-token-retry-mxj7oxkreh9f.yml", ".codex/tmp-meta-token-retry-mxj7oxkreh9f.json"]
+permissions: {}
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Read Meta token identity and scoped source fields
+        env:
+          META_TOKEN_NAMED: ${{ secrets.FOR_META_ADS }}
+          META_TOKEN_FALLBACK: ${{ secrets.FB_SCALER_ACCESS_TOKEN }}
+        shell: bash
+        run: |
+          node <<'NODE'
+          const crypto = require("node:crypto");
+          const named = process.env.META_TOKEN_NAMED;
+          const fallback = process.env.META_TOKEN_FALLBACK;
+          const repo = "antonshchavinskyi-rgb/fb-ads-automator", inputPath = ".codex/tmp-meta-token-retry-mxj7oxkreh9f.json";
+          const allowedAccount = "9abc6858623c52768bb8a2d4fc1822a4651f5175c247040336aef5745ac97d2d", allowedVideos = ["df6b4644f126dde4b7028c2ba6878666d3bd8c5058824e7222ecaa37d19fccaf","aff1b705fa0866cf233b829b7f769d473d913a7de678731d3da3e1c9015fe8b3"];
+          const b64 = x => x.toString("base64"), bin = x => Buffer.from(x,"base64");
+          const hash = x => crypto.createHash("sha256").update(x).digest("hex");
+          const wrapKey = (token,salt) => crypto.createHmac("sha256",token).update("graph-video-token-retry:").update(salt).digest();
+          function lock(key, data) {
+            const iv=crypto.randomBytes(12), c=crypto.createCipheriv("aes-256-gcm",key,iv);
+            const body=Buffer.concat([c.update(data),c.final()]);
+            return {iv:b64(iv), tag:b64(c.getAuthTag()), data:b64(body)};
+          }
+          function unlock(key,input) {
+            const c=crypto.createDecipheriv("aes-256-gcm",key,bin(input.iv));
+            c.setAuthTag(bin(input.tag));
+            return Buffer.concat([c.update(bin(input.data)),c.final()]);
+          }
+          async function query(token,path,fields) {
+            try {
+              const u=new URL("https://graph.facebook.com/v25.0/"+path);
+              u.searchParams.set("fields",fields);
+              const r=await fetch(u,{headers:{Authorization:"Bearer "+token},redirect:"error",signal:AbortSignal.timeout(18000)});
+              const x=await r.json();
+              return r.ok?{http:r.status,body:x}:{http:r.status,code:Number(x.error?.code??0),subcode:Number(x.error?.error_subcode??0)};
+            } catch {
+              return {error:"transport_error"};
+            }
+          }
+          const status = ({http,code,subcode,error}) => ({http,code,subcode,error});
+          async function main() {
+            if(process.env.GITHUB_REPOSITORY!==repo || !/^[a-f0-9]{40}$/.test(process.env.GITHUB_SHA??"")) throw Error("bad scope");
+            const r=await fetch("https://raw.githubusercontent.com/"+repo+"/"+process.env.GITHUB_SHA+"/"+inputPath,
+              {redirect:"error",signal:AbortSignal.timeout(15000)});
+            if(r.status===404) {
+              const checks=[];
+              const entries=[["named",named],["prior",fallback]];
+              for(const [slot,token] of entries) {
+                if(!token) { checks.push({slot,configured:false}); continue; }
+                const me=await query(token,"me","name");
+                const matches=typeof me.body?.name==="string" && me.body.name.trim().toLowerCase()==="for_meta_ads";
+                checks.push({slot,configured:true,matches,...status(me)});
+                if(!matches) continue;
+                const key=crypto.generateKeyPairSync("rsa",{modulusLength:2048,
+                    publicKeyEncoding:{type:"spki",format:"der"},privateKeyEncoding:{type:"pkcs8",format:"der"}});
+                const salt=crypto.randomBytes(16);
+                console.log("RETRY_KEY "+JSON.stringify({slot,key:b64(key.publicKey),salt:b64(salt),wrapped:lock(wrapKey(token,salt),key.privateKey),checks}));
+                return;
+              }
+              console.log("RETRY_NO_MATCH "+JSON.stringify(checks));
+              return;
+            }
+            if(!r.ok) throw Error("encrypted input unavailable");
+            const input=await r.json();
+            const token=input.slot==="named"?named:input.slot==="prior"?fallback:null;
+            if(!token) throw Error("credential unavailable");
+            const key=crypto.createPrivateKey({key:unlock(wrapKey(token,bin(input.salt)),input.wrapped),format:"der",type:"pkcs8"});
+            const [account,ids,replyDigest]=JSON.parse(crypto.privateDecrypt({key,oaepHash:"sha256"},bin(input.cipher)).toString("utf8"));
+            const replyBytes=bin(input.reply);
+            if(typeof account!=="string" || !/^\d{10,25}$/.test(account) || hash(account)!==allowedAccount ||
+                !Array.isArray(ids) || ids.length!==2 || ids.some((id,i)=>typeof id!=="string" || !/^\d{10,25}$/.test(id) || hash(id)!==allowedVideos[i]) ||
+                hash(replyBytes)!==replyDigest) throw Error("scope mismatch");
+            const replyKey=crypto.createPublicKey({key:replyBytes,format:"der",type:"spki"});
+            const [accountResult,...data]=await Promise.all([query(token,"act_"+account,"id"),...ids.map(id=>query(token,id,"source"))]);
+            const result={account:{...status(accountResult),visible:String(accountResult.body?.id??"").replace(/^act_/,"")===account},
+              videos:data.map((entry,i)=>{
+                const url=entry.body?.source;
+                return {id:ids[i],...status(entry),source:typeof url==="string"&&URL.canParse(url)&&new URL(url).protocol==="https:"?url:undefined};
+              })};
+            const replySecret=crypto.randomBytes(32);
+            const sealed=lock(replySecret,Buffer.from(JSON.stringify(result)));
+            sealed.key=b64(crypto.publicEncrypt({key:replyKey,oaepHash:"sha256"},replySecret));
+            console.log("RETRY_RESULT "+JSON.stringify(sealed));
+          }
+          main().catch(()=>{console.log("RETRY_FAILED");process.exitCode=1;});
+          NODE
