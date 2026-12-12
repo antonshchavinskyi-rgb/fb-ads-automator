@@ -539,7 +539,7 @@ def process_hygiene_logic(acc_id, events, errors):
                         f"   Campaign: {esc(parent.get('campaign_name', '—'))}\n"
                         f"   CID: <code>{esc(parent.get('campaign_id', '—'))}</code> | AID: <code>{esc(meta['adset_id'] or '—')}</code>"
                     )
-\n            if skipped_creatives:
+            if skipped_creatives:
                 print(f"🛡️ Пропущено {skipped_creatives} оголошень з відомою помилкою creative.", flush=True)
 
 
