@@ -25,6 +25,9 @@ jobs:
         with:
           python-version: '3.10'
 
+      - name: Validate Hygiene Python syntax
+        run: python -m py_compile fb_hygiene.py fb_api_guard.py fb_config.py
+
       - name: Run FB Hygiene Script
         env:
           FB_ACCESS_TOKEN: ${{ secrets.FB_ACCESS_TOKEN }}
