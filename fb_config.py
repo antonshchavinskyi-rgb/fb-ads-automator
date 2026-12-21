@@ -13,7 +13,7 @@ ACCOUNTS = {
 HISTORY_ACCOUNTS = {'1271459967771680': 'USD', **ACCOUNTS}
 
 # Єдина курсова константа для бізнес-логіки
-USD_PLN_RATE = 3.8
+USD_PLN_RATE = 4.15
 
 # Break-even CPL, USD
 OFFERS = {
