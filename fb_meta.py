@@ -22,6 +22,10 @@ class BackgroundWindowClosed(RuntimeError):
     pass
 
 
+class IncompatibleRanges(RuntimeError):
+    """The multi-range response cannot be safely assigned to calendar periods."""
+
+
 class MetaAPIError(RuntimeError):
     def __init__(self, context, status, code=None, subcode=None):
         self.status, self.code, self.subcode = status, code, subcode
@@ -81,6 +85,7 @@ class MetaClient:
         self.before_request = before_request
         self.account = ''
         self.calls = defaultdict(Counter)
+        self.pages = defaultdict(Counter)
         self.peaks = defaultdict(dict)
         self.reads_ok = defaultdict(set)
         self.retry_counts = Counter()
@@ -145,11 +150,13 @@ class MetaClient:
                 continue
             raise MetaAPIError(context, status, code, sub)
 
-    def read(self, endpoint, params, context):
+    def read(self, endpoint, params, context, *, check_page=None):
         edge = endpoint.rsplit('/', 1)[-1]
         url = endpoint + '?' + urllib.parse.urlencode(params)
         rows, visited, seen_ids = [], set(), set()
         while url:
+            if check_page is not None:
+                check_page(len(visited))
             target = urllib.parse.urlsplit(url)
             if target.scheme != 'https' or target.netloc != 'graph.facebook.com' or url in visited:
                 raise RuntimeError(f'Invalid pagination: {context}')
@@ -163,13 +170,20 @@ class MetaClient:
             if any(not isinstance(r, dict) or not r.get(id_field) for r in data):
                 raise RuntimeError(f'Missing {id_field}: {context}')
             for row in data:
-                if row[id_field] in seen_ids:
+                key = row[id_field]
+                if edge == 'insights' and 'time_ranges' in params:
+                    # The same group legitimately occurs in both periods and on different pages.
+                    key = (key, row.get('date_start'), row.get('date_stop'))
+                    if key in seen_ids:
+                        raise IncompatibleRanges('duplicate group and dates')
+                if key in seen_ids:
                     raise RuntimeError(f'Duplicate {id_field} in pagination: {context}')
-                seen_ids.add(row[id_field])
+                seen_ids.add(key)
             if edge == 'insights':
                 required = {'spend', 'impressions'}.intersection(params['fields'].split(','))
                 if any(r.get(field) in (None, '') for r in data for field in required):
                     raise RuntimeError(f'Incomplete metrics: {context}')
+            self.pages[self.account][edge] += 1
             rows.extend(data)
             url = paging.get('next')
             if url is not None and not isinstance(url, str):

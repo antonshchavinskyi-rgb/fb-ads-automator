@@ -10,6 +10,12 @@ ACCOUNTS = {
     '746852230541150': 'USD',
     '1732457457319086': 'PLN',
 }
+# date_preset=today uses the account timezone. Only combine dates when verified.
+# New accounts without a verified timezone keep the original two requests.
+ACCOUNT_TIMEZONES = {
+    '746852230541150': 'Europe/Warsaw',
+    '1732457457319086': 'Europe/Warsaw',
+}
 HISTORY_ACCOUNTS = {'1271459967771680': 'USD', **ACCOUNTS}
 
 # Єдина курсова константа для бізнес-логіки

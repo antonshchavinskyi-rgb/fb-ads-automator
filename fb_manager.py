@@ -6,9 +6,10 @@ import html
 from datetime import datetime, timedelta
 
 from fb_api_guard import MetaRateLimitError, RuleRun
-from fb_meta import MetaClient, PAGE_SIZE, activity, by_adsets
+from fb_meta import IncompatibleRanges, MetaAPIError, MetaClient, PAGE_SIZE, activity, by_adsets
 from fb_config import (
     ACCOUNTS,
+    ACCOUNT_TIMEZONES,
     OFFERS,
     API_VER,
     POLAND_TZ,
@@ -90,6 +91,71 @@ def change_entity_status(entity_id, new_status):
     return client.set_status(entity_id, new_status)
 
 
+def _split_periods(rows, ranges):
+    """Keep the two original aggregates intact, including delayed conversions."""
+    windows = {(r['since'], r['until']): [] for r in ranges}
+    for row in rows:
+        key = (row.get('date_start'), row.get('date_stop'))
+        if key not in windows:
+            raise IncompatibleRanges('missing or unexpected dates')
+        windows[key].append(row)
+    daily, cumulative = windows.values()
+    if rows and not daily:
+        return None, activity(cumulative, get_leads)
+    if rows and not cumulative:
+        return activity(daily, get_leads), None
+    today, both = activity(daily, get_leads), activity(cumulative, get_leads)
+    for aid, values in today.items():
+        if aid not in both or any(values[k] > both[aid][k] for k in ('s', 'i', 'l')):
+            raise IncompatibleRanges('inconsistent cumulative totals')
+    return today, both
+
+
+def manager_stats(endpoint, acc_id, today):
+    common = {
+        'level': 'adset',
+        'fields': 'adset_id,spend,actions,impressions',
+        'action_attribution_windows': json.dumps(ATTRIBUTION_WINDOW),
+        'limit': PAGE_SIZE,
+    }
+    day = {'since': today.isoformat(), 'until': today.isoformat()}
+    period = {'since': (today - timedelta(days=1)).isoformat(), 'until': today.isoformat()}
+    daily = cumulative = None
+    if (os.getenv('FB_COMBINE_INSIGHTS') != '0'
+            and ACCOUNT_TIMEZONES.get(acc_id) == POLAND_TZ.key):
+        ranges = [day, period]
+        params = {**common, 'fields': common['fields'] + ',date_start,date_stop',
+                  'time_ranges': json.dumps(ranges)}
+        try:
+            rows = fetch_data(endpoint, params, f"combined insights account {acc_id}")
+            daily, cumulative = _split_periods(rows, ranges)
+            if daily is not None and cumulative is not None:
+                print(f'META_WINDOWS account={acc_id} mode=combined '
+                      f'today={len(daily)} both={len(cumulative)}', flush=True)
+                return daily, cumulative
+        except IncompatibleRanges as exc:
+            print(f'::warning::META_WINDOWS account={acc_id} fallback={exc}', flush=True)
+        except MetaAPIError as exc:
+            if exc.code != 100 and exc.status != 414:
+                raise
+            print(f'::warning::META_WINDOWS account={acc_id} fallback=unsupported', flush=True)
+
+    # Preserve the legacy account-local today and Warsaw two-day window.
+    # A failed page, rate limit or timeout never enters this fallback.
+    # Shortly after midnight a day can be absent. Confirm just the missing period.
+    mode = 'separate' if daily is None and cumulative is None else 'confirm_missing'
+    print(f'META_WINDOWS account={acc_id} mode={mode}', flush=True)
+    if daily is None:
+        daily = activity(fetch_data(
+            endpoint, {**common, 'date_preset': 'today'},
+            f"today insights account {acc_id}"), get_leads)
+    if cumulative is None:
+        cumulative = activity(fetch_data(
+            endpoint, {**common, 'time_range': json.dumps(period)},
+            f"today+yesterday insights account {acc_id}"), get_leads)
+    return daily, cumulative
+
+
 def process_offers_logic(acc_id, currency, events):
     """
     Manager працює лише з адсетами, у яких є релевантна активність сьогодні/вчора.
@@ -102,21 +168,7 @@ def process_offers_logic(acc_id, currency, events):
     now_poland = datetime.now(POLAND_TZ)
     today = now_poland.date()
     base = f"https://graph.facebook.com/{API_VER}/act_{acc_id}"
-    common = {
-        'level': 'adset',
-        'fields': 'adset_id,spend,actions,impressions',
-        'action_attribution_windows': json.dumps(ATTRIBUTION_WINDOW),
-        'limit': PAGE_SIZE,
-    }
-    # Keep both original windows, including the activity/UNKNOWN check before 10:00.
-    today_stats = activity(fetch_data(
-        base + '/insights', {**common, 'date_preset': 'today'},
-        f"today insights account {acc_id}"), get_leads)
-    period = {'since': (today - timedelta(days=1)).isoformat(), 'until': today.isoformat()}
-    two_days = activity(fetch_data(
-        base + '/insights', {**common, 'time_range': json.dumps(period)},
-        f"today+yesterday insights account {acc_id}"), get_leads)
-
+    today_stats, two_days = manager_stats(base + '/insights', acc_id, today)
     adsets = by_adsets(fetch_data, base + '/adsets',
                        'id,name,status,effective_status,campaign_id,campaign{name}',
                        today_stats.keys() | two_days.keys(), f"adsets account {acc_id}")

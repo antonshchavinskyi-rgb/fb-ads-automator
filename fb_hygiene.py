@@ -38,6 +38,24 @@ _hygiene_started_monotonic = time.monotonic()
 _hygiene_status_calls = 0
 _hygiene_rejections = {}
 _hygiene_rejections_dirty = False
+_listing_checks = {}
+
+# A parent can suppress delivery without changing the child's own ACTIVE status.
+# This is only a prefilter. The existing local status and age checks remain authoritative.
+_GROUP_STATES = ('ACTIVE', 'CAMPAIGN_PAUSED', 'IN_PROCESS', 'WITH_ISSUES')
+_LIST_STATES = {
+    'adsets': _GROUP_STATES,
+    'ads': _GROUP_STATES + ('ADSET_PAUSED', 'PENDING_REVIEW', 'DISAPPROVED',
+                            'PREAPPROVED', 'PENDING_BILLING_INFO'),
+}
+
+
+class ProbeDeferred(RuntimeError):
+    pass
+
+
+class PageBudgetReached(RuntimeError):
+    pass
 
 
 class HygieneTimeBudgetExceeded(RuntimeError):
@@ -50,11 +68,14 @@ def check_execution_budget():
 
 
 def load_rejections():
-    global _hygiene_rejections, _hygiene_rejections_dirty
+    global _hygiene_rejections, _hygiene_rejections_dirty, _listing_checks
+    _listing_checks = {}
     try:
         with open(HYGIENE_REJECTIONS_FILE, encoding='utf-8') as f:
             payload = json.load(f)
         _hygiene_rejections = payload.get('failures', {})
+        if isinstance(payload.get('listing_checks'), dict):
+            _listing_checks = payload['listing_checks']
     except FileNotFoundError:
         _hygiene_rejections = {}
     except Exception as e:
@@ -95,11 +116,12 @@ def save_rejections():
     if not _hygiene_rejections_dirty:
         return
 
-    content = json.dumps({'failures': _hygiene_rejections}, ensure_ascii=False, indent=2) + '\n'
+    content = json.dumps({'failures': _hygiene_rejections, 'listing_checks': _listing_checks},
+                         ensure_ascii=False, indent=2) + '\n'
     repo = os.getenv('GITHUB_REPOSITORY')
     token = os.getenv('META_GITHUB_TOKEN')
     if not repo or not token:
-        print("⚠️ Карантин нових проблемних оголошень не збережено між запусками: немає GitHub token.", flush=True)
+        print("⚠️ Кеш Hygiene не збережено між запусками: немає GitHub token.", flush=True)
         return
 
     path = HYGIENE_REJECTIONS_FILE
@@ -114,7 +136,7 @@ def save_rejections():
     with urllib.request.urlopen(req, timeout=20) as response:
         current = json.load(response)
     payload = json.dumps({
-        'message': 'Update Hygiene rejected creative cache',
+        'message': 'Update Hygiene cache and list filter validation',
         'branch': 'main',
         'sha': current['sha'],
         'content': base64.b64encode(content.encode('utf-8')).decode('ascii'),
@@ -214,6 +236,108 @@ def get_leads(actions_list):
     return 0
 
 
+def _record_check(key, enabled):
+    global _hygiene_rejections_dirty
+    _listing_checks[key] = {
+        'enabled': enabled,
+        'expires': (datetime.now(timezone.utc) + timedelta(days=30)).isoformat(),
+    }
+    _hygiene_rejections_dirty = True
+
+
+def _check_result(key):
+    record = _listing_checks.get(key)
+    if isinstance(record, dict) and isinstance(record.get('enabled'), bool):
+        try:
+            if datetime.fromisoformat(record['expires']) > datetime.now(timezone.utc):
+                return record['enabled']
+        except (KeyError, TypeError, ValueError):
+            pass
+    return None
+
+
+def _active_states(rows):
+    return {r['id']: r.get('effective_status') for r in rows if r.get('status') == 'ACTIVE'}
+
+
+def inventory(acc_id, edge, fields, errors):
+    """Use a smaller list only after exact per-account validation against the full edge."""
+    endpoint = f'https://graph.facebook.com/{API_VER}/act_{acc_id}/{edge}'
+    context = f'{edge} account {acc_id}'
+    params = {'fields': fields, 'limit': PAGE_SIZE}
+    states = _LIST_STATES[edge]
+    selection = {'effective_status': json.dumps(states)}
+    key = f'{API_VER}:{acc_id}:{edge}:1'
+    mode = _check_result(key) if os.getenv('FB_HYGIENE_FILTER') != '0' else False
+    if mode:
+        try:
+            rows = fetch_data(endpoint, {**params, **selection}, None, context)
+        except MetaAPIError as exc:
+            if exc.code != 100 and exc.status != 414:
+                raise
+        else:
+            if rows and all(r.get('status') and r.get('effective_status') in states for r in rows):
+                print(f'HYGIENE_FILTER {context} mode=filtered rows={len(rows)}', flush=True)
+                return rows, True
+        # Recheck empty, ignored and rejected filters using a fresh full list.
+        _record_check(key, False)
+        print(f'::warning::HYGIENE_FILTER {context} fallback=full', flush=True)
+
+    before = client.pages[acc_id][edge]
+    rows = fetch_data(endpoint, params, errors, context)
+    pages = client.pages[acc_id][edge] - before
+    print(f'HYGIENE_FILTER {context} mode=full pages={pages} rows={len(rows)}', flush=True)
+    if mode is not None or pages < 2 or errors:
+        return rows, False
+    expected = _active_states(rows)
+    possible = [r for r in rows if r.get('effective_status') in states]
+    if not expected or len(possible) > (pages - 1) * PAGE_SIZE:
+        return rows, False
+    if _active_states(possible) != expected:
+        _record_check(key, False)
+        print(f'::warning::HYGIENE_FILTER {context} excluded active objects', flush=True)
+        return rows, False
+    # This optional comparison must leave room for the required reports and writes.
+    prior = client.calls[acc_id]['GET ' + edge]
+
+    def check_page(done):
+        if done >= pages - 1 or client.calls[acc_id]['GET ' + edge] - prior >= pages - 1:
+            raise PageBudgetReached()
+        now = time.monotonic()
+        if (max(client.peaks[acc_id].values(), default=0) >= 75
+                or (client.deadline is not None and client.deadline - now < 90)
+                or now - _hygiene_started_monotonic > HYGIENE_TIME_BUDGET_SECONDS - 90):
+            raise ProbeDeferred()
+
+    probe = {**params, **selection, 'fields': 'id,status,effective_status'}
+    try:
+        sample = client.read(endpoint, probe, context + ' check', check_page=check_page)
+        matched = (client.calls[acc_id]['GET ' + edge] - prior < pages
+                   and _active_states(sample) == expected
+                   and all(r.get('status') and r.get('effective_status') in states for r in sample))
+    except (MetaRateLimitError, BackgroundWindowClosed, HygieneTimeBudgetExceeded):
+        raise
+    except ProbeDeferred:
+        print(f'HYGIENE_FILTER {context} check deferred for Manager', flush=True)
+        return rows, False
+    except PageBudgetReached:
+        matched = False
+    except MetaAPIError as exc:
+        if exc.code != 100 and exc.status != 414:
+            print(f'::warning::HYGIENE_FILTER {context} check deferred', flush=True)
+            return rows, False
+        matched = False
+    except RuntimeError:
+        print(f'::warning::HYGIENE_FILTER {context} incomplete check', flush=True)
+        return rows, False
+    _record_check(key, matched)
+    probes = client.calls[acc_id]['GET ' + edge] - prior
+    print(f'HYGIENE_FILTER {context} mode=verify active={len(expected)} matched={matched} '
+          f'full_pages={pages} probe_gets={probes}', flush=True)
+    # On the first run decisions always use the original complete list.
+    return rows, False
+
+
 def process_hygiene_logic(acc_id, events, errors):
     attempted = set()
 
@@ -249,13 +373,9 @@ def process_hygiene_logic(acc_id, events, errors):
     })
 
     # 1. Адсети: власний status ACTIVE, старші за 3 дні, 0 показів за last_7d.
-    # effective_status не використовуємо як фільтр: Hygiene має чистити також
-    # ACTIVE-адсети всередині PAUSED кампаній.
-    raw_adsets = fetch_data(
-        f"https://graph.facebook.com/{API_VER}/act_{acc_id}/adsets",
-        {'fields': 'id,name,status,effective_status,created_time,start_time,campaign_id,campaign{name}', 'limit': PAGE_SIZE},
-        errors,
-        f"adsets account {acc_id}",
+    raw_adsets, narrowed = inventory(
+        acc_id, 'adsets',
+        'id,name,status,effective_status,created_time,start_time,campaign_id,campaign{name}', errors,
     )
 
     adset_meta = {}
@@ -392,14 +512,11 @@ def process_hygiene_logic(acc_id, events, errors):
                         )
 
     # 2. Оголошення: власний status ACTIVE, старші за 3 дні, 0 показів за last_7d.
-    # effective_status не використовуємо як фільтр: Hygiene має чистити також
-    # ACTIVE-оголошення всередині PAUSED кампаній/адсетів.
-    raw_ads = fetch_data(
-        f"https://graph.facebook.com/{API_VER}/act_{acc_id}/ads",
-        {'fields': 'id,name,status,created_time,updated_time,adset_id', 'limit': PAGE_SIZE},
-        errors,
-        f"ads account {acc_id}",
-    )
+    fields = 'id,name,status,effective_status,created_time,updated_time,adset_id'
+    if narrowed:
+        # An active ad may still need the name of a paused group for its notification.
+        fields += ',adset{name},campaign{id,name}'
+    raw_ads, _ = inventory(acc_id, 'ads', fields, errors)
 
     active_ads = {}
     skipped_creatives = 0
@@ -411,6 +528,14 @@ def process_hygiene_logic(acc_id, events, errors):
             if cached_rejection(ad['id'], ad.get('updated_time')):
                 skipped_creatives += 1
                 continue
+            aid = ad.get('adset_id')
+            if narrowed and aid and aid not in adset_meta:
+                campaign = ad.get('campaign') or {}
+                adset_meta[aid] = {
+                    'name': (ad.get('adset') or {}).get('name', ''),
+                    'campaign_id': campaign.get('id', ''),
+                    'campaign_name': campaign.get('name', ''),
+                }
             active_ads[ad['id']] = {
                 'name': ad.get('name', ''),
                 'adset_id': ad.get('adset_id', ''),
@@ -503,8 +628,8 @@ def main():
     try:
         save_rejections()
     except Exception as e:
-        all_errors.append(f"Не вдалося зберегти Hygiene creative exclusions: {esc(e)}")
-        print(f"⚠️ Помилка збереження creative exclusions: {e}", flush=True)
+        all_errors.append(f"Не вдалося зберегти кеш Hygiene: {esc(e)}")
+        print(f"⚠️ Помилка збереження кешу Hygiene: {e}", flush=True)
 
     run.finish()
     time_str = now_poland.strftime('%Y-%m-%d %H:%M')

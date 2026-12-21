@@ -27,6 +27,7 @@ jobs:
 
       - name: Run FB Manager Script
         env:
+          FB_COMBINE_INSIGHTS: ${{ vars.FB_COMBINE_INSIGHTS }}
           FB_FILTER_BY_ACTIVITY: ${{ vars.FB_FILTER_BY_ACTIVITY }}
           FB_ACCESS_TOKEN: ${{ secrets.FB_ACCESS_TOKEN }}
           META_GITHUB_TOKEN: ${{ github.token }}
