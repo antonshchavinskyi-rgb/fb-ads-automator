@@ -1,7 +1,8 @@
 {
   "channel": "main",
-  "set_at": "2026-12-21T10:18:14.152025+00:00",
-  "until": "2026-12-21T11:18:14.152025+00:00",
-  "reason": "Code 17/2446079",
-  "triggered_by": "fb_manager"
+  "until": null,
+  "recovered_at": "2026-12-21T11:30:58.380865+00:00",
+  "previous_reason": "Code 17/2446079",
+  "previous_triggered_by": "fb_manager",
+  "accounts": {}
 }
