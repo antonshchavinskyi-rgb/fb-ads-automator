@@ -7,6 +7,7 @@ import fb_hygiene as hygiene
 OLD_TIME = '2026-01-01T00:00:00+0000'
 
 
+@patch.dict(hygiene.ACCOUNTS, {'acc': 'USD'})
 class HygieneFailClosedTests(unittest.TestCase):
     def test_adset_insights_error_never_pauses_adset(self):
         def fake_fetch(endpoint, params, errors=None, context=''):
@@ -14,7 +15,8 @@ class HygieneFailClosedTests(unittest.TestCase):
                 return [{
                     'id': 'a1',
                     'name': 'Old AdSet',
-                    'effective_status': 'ACTIVE',
+                    'status': 'ACTIVE',
+                    'effective_status': 'CAMPAIGN_PAUSED',
                     'created_time': OLD_TIME,
                     'campaign_id': 'c1',
                     'campaign': {'name': '1391 - зал'},
@@ -41,7 +43,8 @@ class HygieneFailClosedTests(unittest.TestCase):
                 return [{
                     'id': 'a1',
                     'name': 'Old AdSet',
-                    'effective_status': 'ACTIVE',
+                    'status': 'ACTIVE',
+                    'effective_status': 'CAMPAIGN_PAUSED',
                     'created_time': OLD_TIME,
                     'campaign_id': 'c1',
                     'campaign': {'name': '1391 - зал'},
@@ -69,7 +72,8 @@ class HygieneFailClosedTests(unittest.TestCase):
                 return [{
                     'id': 'ad1',
                     'name': 'Old Ad',
-                    'effective_status': 'ACTIVE',
+                    'status': 'ACTIVE',
+                    'effective_status': 'CAMPAIGN_PAUSED',
                     'created_time': OLD_TIME,
                     'adset_id': 'a1',
                 }]

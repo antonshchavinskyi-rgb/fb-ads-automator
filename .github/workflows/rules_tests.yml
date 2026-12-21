@@ -1,0 +1,29 @@
+name: Rules offline tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '*.py'
+      - '.github/workflows/rules_tests.yml'
+  pull_request:
+    paths:
+      - '*.py'
+      - '.github/workflows/rules_tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+      - name: Run offline tests without ad credentials
+        run: python -B -m unittest discover

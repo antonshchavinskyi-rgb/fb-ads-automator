@@ -9,7 +9,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from fb_config import ACCOUNTS, ATTRIBUTION_WINDOW, OFFERS, POLAND_TZ, currency_rate
+from fb_config import HISTORY_ACCOUNTS as ACCOUNTS, ATTRIBUTION_WINDOW, OFFERS, POLAND_TZ, currency_rate
 
 API_VER = os.environ.get("FB_API_VER", "v25.0")
 ACCESS_TOKEN = os.environ.get("FB_ACCESS_TOKEN") or os.environ.get("FB_SCALER_ACCESS_TOKEN")

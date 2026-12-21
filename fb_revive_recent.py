@@ -1,15 +1,13 @@
 import os
 import urllib.request
 import urllib.parse
-import urllib.error
 import json
-import time
 import html
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-from fb_api_guard import MetaRateLimitError, cooldown_active, set_cooldown, clear_after_success
-
+from fb_api_guard import MetaRateLimitError, RuleRun
+from fb_meta import BackgroundWindowClosed, MetaClient, PAGE_SIZE, activity, by_adsets
 from fb_config import (
     ACCOUNTS,
     OFFERS,
@@ -72,83 +70,12 @@ def send_telegram_lines(header, lines, max_chars=3800):
         send_telegram(chunk)
 
 
-def fetch_data(endpoint, params, errors=None, context=""):
-    """
-    Meta GET with compact transient-rate-limit handling.
+client = MetaClient(ACCESS_TOKEN)
 
-    For transient application/request limits (code 4 / code 17 / subcode 1504022)
-    we back off instead of immediately failing or retrying forever.
-    """
-    params = dict(params)
-    params['access_token'] = ACCESS_TOKEN
-    query_string = urllib.parse.urlencode(params)
-    url = f"{endpoint}?{query_string}"
 
-    results = []
-    rate_limit_delays = [15, 30, 60]
-    rate_limit_attempt = 0
+def fetch_data(endpoint, params, context=""):
+    return client.read(endpoint, params, context)
 
-    while url:
-        time.sleep(0.2)
-        try:
-            req = urllib.request.Request(url)
-            with urllib.request.urlopen(req) as response:
-                data = json.loads(response.read().decode('utf-8'))
-                results.extend(data.get('data', []))
-                url = data.get('paging', {}).get('next') if 'paging' in data else None
-                rate_limit_attempt = 0
-        except urllib.error.HTTPError as e:
-            error_body = e.read().decode('utf-8')
-            try:
-                payload = json.loads(error_body)
-                meta_error = payload.get('error', {})
-            except Exception:
-                meta_error = {}
-
-            code = meta_error.get('code')
-            subcode = meta_error.get('error_subcode')
-            is_transient = bool(meta_error.get('is_transient'))
-            message = meta_error.get('message') or error_body
-
-            is_rate_limit = (
-                code in (4, 17)
-                or subcode == 1504022
-                or 'request limit' in str(message).lower()
-                or 'user request limit' in str(message).lower()
-            )
-
-            if is_rate_limit and rate_limit_attempt < len(rate_limit_delays):
-                delay = rate_limit_delays[rate_limit_attempt]
-                rate_limit_attempt += 1
-                print(
-                    f" ⏳ Meta rate limit ({context}) code={code} subcode={subcode}. "
-                    f"Пауза {delay} сек, спроба {rate_limit_attempt}/{len(rate_limit_delays)}...",
-                    flush=True,
-                )
-                time.sleep(delay)
-                continue
-
-            if is_rate_limit:
-                raise MetaRateLimitError(
-                    context=context,
-                    code=code,
-                    subcode=subcode,
-                    http_status=e.code,
-                )
-            else:
-                msg = f"API Meta HTTP {e.code} {context}: code={code}, subcode={subcode}, message={message}"
-
-            print(f" ❌ {msg}", flush=True)
-            if errors is not None:
-                errors.append(msg)
-            break
-        except Exception as e:
-            msg = f"Помилка з'єднання {context}: {e}"
-            print(f" ⚠️ {msg}", flush=True)
-            if errors is not None:
-                errors.append(msg)
-            break
-    return results
 
 def get_leads(actions_list):
     for action in actions_list:
@@ -158,40 +85,14 @@ def get_leads(actions_list):
 
 
 def change_entity_status(entity_id, new_status, errors=None, context=""):
-    time.sleep(0.1)
-    url = f"https://graph.facebook.com/{API_VER}/{entity_id}"
-    data = urllib.parse.urlencode({'status': new_status, 'access_token': ACCESS_TOKEN}).encode('utf-8')
     try:
-        req = urllib.request.Request(url, data=data)
-        with urllib.request.urlopen(req):
-            return True
-    except urllib.error.HTTPError as e:
-        body = e.read().decode('utf-8')
-        try:
-            payload = json.loads(body)
-            meta_error = payload.get('error', {})
-        except Exception:
-            meta_error = {}
-        code = meta_error.get('code')
-        subcode = meta_error.get('error_subcode')
-        message = meta_error.get('message') or body
-        if code in (4, 17) or 'request limit' in str(message).lower() or 'user request limit' in str(message).lower():
-            raise MetaRateLimitError(
-                context=context or f"change status {entity_id}",
-                code=code,
-                subcode=subcode,
-                http_status=e.code,
-            )
-        msg = f"HTTP {e.code} при зміні статусу {context or entity_id}: {body}"
-        print(f" ❌ {msg}", flush=True)
+        return client.set_status(entity_id, new_status)
+    except (MetaRateLimitError, BackgroundWindowClosed):
+        raise
+    except RuntimeError as exc:
         if errors is not None:
-            errors.append(msg)
-        return False
-    except Exception as e:
-        msg = f"Помилка зміни статусу {context or entity_id}: {e}"
-        print(f" ❌ {msg}", flush=True)
-        if errors is not None:
-            errors.append(msg)
+            errors.append(f"{context}: {exc}")
+        print(f" ❌ {exc}", flush=True)
         return False
 
 
@@ -212,68 +113,40 @@ def get_account_state(acc_id, currency, time_ranges, errors, warnings):
     повні попередні дні. Старі кампанії без активності не перевіряються,
     тому не створюють UNKNOWN CAMPAIGN FORMAT шум.
     """
-    campaigns_raw = fetch_data(
-        f"https://graph.facebook.com/{API_VER}/act_{acc_id}/campaigns",
-        {'fields': 'id,name,status,effective_status', 'limit': 250},
-        errors,
-        f"campaigns account {acc_id}",
-    )
-
-    active_campaigns = {
-        c['id']: c
-        for c in campaigns_raw
-        if c.get('effective_status') == 'ACTIVE'
-    }
-
-    adsets_raw = fetch_data(
-        f"https://graph.facebook.com/{API_VER}/act_{acc_id}/adsets",
-        {'fields': 'id,name,status,effective_status,campaign_id', 'limit': 250},
-        errors,
-        f"adsets account {acc_id}",
-    )
-
-    raw_candidates = {}
-    for adset in adsets_raw:
-        if adset.get('status') != 'PAUSED':
-            continue
-
-        campaign_id = adset.get('campaign_id')
-        campaign = active_campaigns.get(campaign_id)
-        if not campaign:
-            continue
-
-        raw_candidates[adset['id']] = {
-            'adset_id': adset['id'],
-            'adset_name': adset.get('name', ''),
-            'campaign_id': campaign_id,
-            'campaign_name': campaign.get('name', ''),
-            'recent_spend': 0.0,
-            'recent_leads': 0,
-            'recent_impressions': 0,
-        }
-
-    if not raw_candidates:
-        return {}, defaultdict(list)
-
-    insights_endpoint = f"https://graph.facebook.com/{API_VER}/act_{acc_id}/insights"
-    recent = fetch_data(
-        insights_endpoint,
+    client.account = acc_id
+    base = f"https://graph.facebook.com/{API_VER}/act_{acc_id}"
+    stats = activity(fetch_data(
+        base + '/insights',
         {
             'level': 'adset',
             'fields': 'adset_id,spend,actions,impressions',
             'time_range': time_ranges['recent'],
             'action_attribution_windows': json.dumps(ATTRIBUTION_WINDOW),
-            'limit': 250,
+            'limit': PAGE_SIZE,
         },
-        errors,
-        f"recent insights account {acc_id}",
-    )
-    for row in recent:
-        aid = row.get('adset_id')
-        if aid in raw_candidates:
-            raw_candidates[aid]['recent_spend'] = float(row.get('spend', 0))
-            raw_candidates[aid]['recent_leads'] = get_leads(row.get('actions', []))
-            raw_candidates[aid]['recent_impressions'] = int(row.get('impressions', 0))
+        f"recent insights account {acc_id}"), get_leads)
+
+    adsets = by_adsets(fetch_data, base + '/adsets',
+                       'id,name,status,campaign_id,campaign{name,effective_status}',
+                       stats.keys(), f"adsets account {acc_id}")
+    raw_candidates = {}
+    for adset in adsets:
+        if adset.get('status') != 'PAUSED':
+            continue
+        campaign = adset.get('campaign') or {}
+        if not campaign.get('effective_status'):
+            raise RuntimeError('Немає підтвердженого статусу кампанії.')
+        if campaign['effective_status'] != 'ACTIVE':
+            continue
+        aid = adset['id']
+        raw_candidates[aid] = {
+            'adset_name': adset.get('name', ''),
+            'campaign_id': adset['campaign_id'],
+            'campaign_name': campaign.get('name', ''),
+            'recent_spend': stats[aid]['s'],
+            'recent_leads': stats[aid]['l'],
+            'recent_impressions': stats[aid]['i'],
+        }
 
     candidates = {}
     rate = currency_rate(currency)
@@ -319,22 +192,16 @@ def get_account_state(acc_id, currency, time_ranges, errors, warnings):
             'recent_impressions': raw['recent_impressions'],
         }
 
-    if not candidates:
-        return {}, defaultdict(list)
-
-    ads_raw = fetch_data(
-        f"https://graph.facebook.com/{API_VER}/act_{acc_id}/ads",
-        {'fields': 'id,name,status,effective_status,adset_id', 'limit': 250},
-        errors,
-        f"ads account {acc_id}",
-    )
+    qualified = [aid for aid, row in candidates.items() if qualifies_recent(row)[0]]
     ads_by_adset = defaultdict(list)
-    for ad in ads_raw:
-        aid = ad.get('adset_id')
-        if aid in candidates:
-            ads_by_adset[aid].append(ad)
+    for ad in by_adsets(fetch_data, base + '/ads', 'id,status,adset_id',
+                        qualified, f"ads account {acc_id}"):
+        if not ad.get('status'):
+            raise RuntimeError('Немає підтвердженого статусу оголошення.')
+        ads_by_adset[ad['adset_id']].append(ad)
 
     return candidates, ads_by_adset
+
 
 def qualifies_recent(candidate):
     leads = candidate['recent_leads']
@@ -377,18 +244,9 @@ def activate_candidate(candidate, ads_by_adset, errors, dry_run=False):
 
 def main():
     if not ACCESS_TOKEN:
-        print("❌ Помилка: FB_ACCESS_TOKEN не знайдено в змінних середовища!", flush=True)
-        return
+        raise RuntimeError('FB_ACCESS_TOKEN не знайдено в змінних середовища')
 
-    cooldown, cooldown_state = cooldown_active("main")
-    if cooldown:
-        print(
-            f"⏸️ FB Revive RECENT пропущено: Meta API cooldown до {cooldown_state.get('until')} "
-            f"| {cooldown_state.get('reason', '')}",
-            flush=True,
-        )
-        return
-
+    run = RuleRun('fb_revive_recent', client, ACCOUNTS)
     now_poland = datetime.now(POLAND_TZ)
     time_ranges = build_time_ranges(now_poland)
     mode_label = 'DRY RUN' if REVIVE_DRY_RUN else 'LIVE'
@@ -401,56 +259,63 @@ def main():
     ads_maps = {}
 
     for acc_id, currency in ACCOUNTS.items():
+        if not run.allow(acc_id):
+            continue
         try:
             candidates, ads_by_adset = get_account_state(acc_id, currency, time_ranges, errors, warnings)
             account_states[acc_id] = candidates
             ads_maps[acc_id] = ads_by_adset
             print(f"📊 Акаунт {acc_id} ({currency}): paused candidates = {len(candidates)}", flush=True)
-        except MetaRateLimitError as e:
-            reason = f"Code {e.code}" + (f"/{e.subcode}" if e.subcode else "")
-            print(f" 🚨 {e}", flush=True)
-            try:
-                set_cooldown("main", reason, "fb_revive_recent")
-            except Exception as guard_error:
-                print(f" ⚠️ Не вдалося зберегти API cooldown: {guard_error}", flush=True)
-            errors.append(f"Акаунт {acc_id} ({currency}): {e}")
+        except BackgroundWindowClosed as exc:
+            errors.append(f"Акаунт {acc_id}: {exc}")
             break
+        except MetaRateLimitError as e:
+            run.limit(acc_id, e)
+            errors.append(f"Акаунт {acc_id} ({currency}): {e}")
         except Exception as e:
             msg = f"Акаунт {acc_id} ({currency}): {e}"
             print(f" ❌ {msg}", flush=True)
             errors.append(msg)
 
-    try:
-        clear_after_success("main")
-    except Exception as guard_error:
-        print(f" ⚠️ Не вдалося очистити API cooldown: {guard_error}", flush=True)
-
-    recent_selected = []
-    for acc_id, candidates in account_states.items():
-        for candidate in candidates.values():
-            ok, cpl = qualifies_recent(candidate)
-            if ok:
-                candidate['recent_cpl'] = cpl
-                recent_selected.append(candidate)
-
     recent_events = []
-    for candidate in recent_selected:
-        ok, activated_ads = activate_candidate(
-            candidate, ads_maps[candidate['account_id']], errors, dry_run=REVIVE_DRY_RUN
-        )
-        if not ok:
+    for acc_id, candidates in account_states.items():
+        if not run.allow(acc_id):
             continue
-        sym = currency_symbol(candidate['currency'])
-        recent_events.append(
-            f"{'🧪' if REVIVE_DRY_RUN else '🟢'} <b>{'DRY RUN • ' if REVIVE_DRY_RUN else ''}RECENT 2D</b> [{esc(candidate['category'].upper())}] {esc(candidate['adset_name'])}\n"
-            f"   Rule: <b>2 повні попередні дні</b> • {esc(time_ranges['recent_label'])}\n"
-            f"   Account: <code>{candidate['account_id']}</code>\n"
-            f"   Campaign: {esc(candidate['campaign_name'])}\n"
-            f"   Campaign ID: <code>{candidate['campaign_id']}</code> | Adset ID: <code>{candidate['adset_id']}</code>\n"
-            f"   {candidate['recent_leads']} лідів • CPL {candidate['recent_cpl']:.2f}{sym} • BE {candidate['be']:.2f}{sym}"
-            + (f" • ads +{activated_ads}" if activated_ads else "")
-        )
+        before = len(errors)
+        for candidate in candidates.values():
+            qualifies, cpl = qualifies_recent(candidate)
+            if not qualifies:
+                continue
+            candidate['recent_cpl'] = cpl
+            try:
+                ok, activated_ads = activate_candidate(
+                    candidate, ads_maps[acc_id], errors, dry_run=REVIVE_DRY_RUN
+                )
+            except BackgroundWindowClosed as exc:
+                errors.append(f"Акаунт {acc_id}: {exc}")
+                break
+            except MetaRateLimitError as exc:
+                run.limit(acc_id, exc)
+                errors.append(f"Акаунт {acc_id}: {exc}")
+                break
+            if not ok:
+                continue
+            sym = currency_symbol(candidate['currency'])
+            recent_events.append(
+                f"{'🧪' if REVIVE_DRY_RUN else '🟢'} <b>{'DRY RUN • ' if REVIVE_DRY_RUN else ''}RECENT 2D</b> [{esc(candidate['category'].upper())}] {esc(candidate['adset_name'])}\n"
+                f"   Rule: <b>2 повні попередні дні</b> • {esc(time_ranges['recent_label'])}\n"
+                f"   Account: <code>{candidate['account_id']}</code>\n"
+                f"   Campaign: {esc(candidate['campaign_name'])}\n"
+                f"   Campaign ID: <code>{candidate['campaign_id']}</code> | Adset ID: <code>{candidate['adset_id']}</code>\n"
+                f"   {candidate['recent_leads']} лідів • CPL {candidate['recent_cpl']:.2f}{sym} • BE {candidate['be']:.2f}{sym}"
+                + (f" • ads +{activated_ads}" if activated_ads else "")
+            )
+        if len(errors) == before:
+            run.results[acc_id] = 'complete'
 
+    run.finish()
+    if run.blocked and not errors:
+        warnings.append('Частину перевірок пропущено через паузу Meta API.')
     time_str = now_poland.strftime('%Y-%m-%d %H:%M')
     summary = (
         f"🌅 <b>FB Revive RECENT 2D — {'DRY RUN' if REVIVE_DRY_RUN else 'LIVE'}</b> ({time_str})\n"
@@ -473,4 +338,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    finally:
+        client.report()

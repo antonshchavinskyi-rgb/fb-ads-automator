@@ -1,14 +1,12 @@
 import os
 import urllib.request
 import urllib.parse
-import urllib.error
 import json
-import time
 import html
 from datetime import datetime, timedelta
 
-from fb_api_guard import MetaRateLimitError, cooldown_active, set_cooldown, clear_after_success
-
+from fb_api_guard import MetaRateLimitError, RuleRun
+from fb_meta import MetaClient, PAGE_SIZE, activity, by_adsets
 from fb_config import (
     ACCOUNTS,
     OFFERS,
@@ -74,79 +72,12 @@ def send_telegram_lines(header, lines, max_chars=3800):
         send_telegram(chunk)
 
 
+client = MetaClient(ACCESS_TOKEN)
+
+
 def fetch_data(endpoint, params, context=""):
-    """
-    Meta GET з обмеженими повторними спробами.
+    return client.read(endpoint, params, context)
 
-    Manager не може чекати rate limit безкінечно: після 15/30/60 сек
-    повторів завершуємо поточний акаунт з помилкою. main() надішле
-    Telegram alert, а наступний cron-запуск спробує знову.
-    """
-    params = dict(params)
-    params['access_token'] = ACCESS_TOKEN
-    query_string = urllib.parse.urlencode(params)
-    url = f"{endpoint}?{query_string}"
-
-    results = []
-    rate_limit_delays = [15, 30, 60]
-    rate_limit_attempt = 0
-
-    while url:
-        time.sleep(0.1)
-        try:
-            req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=30) as response:
-                data = json.loads(response.read().decode('utf-8'))
-                results.extend(data.get('data', []))
-                url = data.get('paging', {}).get('next') if 'paging' in data else None
-                rate_limit_attempt = 0
-        except urllib.error.HTTPError as e:
-            error_body = e.read().decode('utf-8')
-            try:
-                payload = json.loads(error_body)
-                meta_error = payload.get('error', {})
-            except Exception:
-                meta_error = {}
-
-            code = meta_error.get('code')
-            subcode = meta_error.get('error_subcode')
-            message = meta_error.get('message') or error_body
-            is_rate_limit = (
-                code in (4, 17)
-                or subcode == 1504022
-                or 'request limit' in str(message).lower()
-                or 'user request limit' in str(message).lower()
-            )
-
-            if is_rate_limit and rate_limit_attempt < len(rate_limit_delays):
-                delay = rate_limit_delays[rate_limit_attempt]
-                rate_limit_attempt += 1
-                print(
-                    f" ⏳ Meta rate limit ({context}) code={code} subcode={subcode}. "
-                    f"Пауза {delay} сек, спроба {rate_limit_attempt}/{len(rate_limit_delays)}...",
-                    flush=True,
-                )
-                time.sleep(delay)
-                continue
-
-            if is_rate_limit:
-                raise MetaRateLimitError(
-                    context=context,
-                    code=code,
-                    subcode=subcode,
-                    http_status=e.code,
-                )
-
-            raise RuntimeError(
-                f"API Meta HTTP {e.code} {context}: "
-                f"code={code}, subcode={subcode}, message={message}"
-            )
-        except RuntimeError:
-            raise
-        except Exception as e:
-            raise RuntimeError(f"Помилка з'єднання {context}: {e}") from e
-
-    return results
 
 def get_leads(actions_list):
     for action in actions_list:
@@ -156,33 +87,7 @@ def get_leads(actions_list):
 
 
 def change_entity_status(entity_id, new_status):
-    time.sleep(0.1)
-    url = f"https://graph.facebook.com/{API_VER}/{entity_id}"
-    data = urllib.parse.urlencode({'status': new_status, 'access_token': ACCESS_TOKEN}).encode('utf-8')
-    try:
-        req = urllib.request.Request(url, data=data)
-        with urllib.request.urlopen(req, timeout=30):
-            return True
-    except urllib.error.HTTPError as e:
-        body = e.read().decode('utf-8')
-        try:
-            payload = json.loads(body)
-            meta_error = payload.get('error', {})
-        except Exception:
-            meta_error = {}
-        code = meta_error.get('code')
-        subcode = meta_error.get('error_subcode')
-        message = meta_error.get('message') or body
-        if code in (4, 17) or 'request limit' in str(message).lower() or 'user request limit' in str(message).lower():
-            raise MetaRateLimitError(
-                context=f"change status {entity_id}",
-                code=code,
-                subcode=subcode,
-                http_status=e.code,
-            )
-        raise RuntimeError(f"HTTP {e.code} при зміні статусу ID {entity_id}: {body}")
-    except Exception as e:
-        raise RuntimeError(f"Помилка зміни статусу ID {entity_id}: {e}") from e
+    return client.set_status(entity_id, new_status)
 
 
 def process_offers_logic(acc_id, currency, events):
@@ -193,63 +98,46 @@ def process_offers_logic(acc_id, currency, events):
     rate = currency_rate(currency)
     sym = currency_symbol(currency)
 
-    endpoint = f"https://graph.facebook.com/{API_VER}/act_{acc_id}/adsets"
-    raw_adsets = fetch_data(endpoint, {
-        'fields': 'id,name,status,effective_status,campaign_id,campaign{name}',
-        'limit': 250,
-    }, f"adsets account {acc_id}")
+    client.account = acc_id
+    now_poland = datetime.now(POLAND_TZ)
+    today = now_poland.date()
+    base = f"https://graph.facebook.com/{API_VER}/act_{acc_id}"
+    common = {
+        'level': 'adset',
+        'fields': 'adset_id,spend,actions,impressions',
+        'action_attribution_windows': json.dumps(ATTRIBUTION_WINDOW),
+        'limit': PAGE_SIZE,
+    }
+    # Keep both original windows, including the activity/UNKNOWN check before 10:00.
+    today_stats = activity(fetch_data(
+        base + '/insights', {**common, 'date_preset': 'today'},
+        f"today insights account {acc_id}"), get_leads)
+    period = {'since': (today - timedelta(days=1)).isoformat(), 'until': today.isoformat()}
+    two_days = activity(fetch_data(
+        base + '/insights', {**common, 'time_range': json.dumps(period)},
+        f"today+yesterday insights account {acc_id}"), get_leads)
 
+    adsets = by_adsets(fetch_data, base + '/adsets',
+                       'id,name,status,effective_status,campaign_id,campaign{name}',
+                       today_stats.keys() | two_days.keys(), f"adsets account {acc_id}")
+    if datetime.now(POLAND_TZ).date() != today:
+        raise RuntimeError('Змінилася дата під час збору статистики. Зміни скасовано.')
+    zero = {'s': 0.0, 'l': 0, 'i': 0}
     raw_candidates = {}
-    for adset in raw_adsets:
-        eff_status = adset.get('effective_status', adset.get('status'))
-        if eff_status not in ['ACTIVE', 'PAUSED']:
+    for adset in adsets:
+        if adset.get('effective_status', adset.get('status')) not in ('ACTIVE', 'PAUSED'):
             continue
-        raw_candidates[adset['id']] = {
-            'id': adset['id'],
+        aid = adset['id']
+        if not adset.get('status'):
+            raise RuntimeError(f'Немає статусу групи {aid}')
+        raw_candidates[aid] = {
             'name': adset.get('name', ''),
-            'status': adset.get('status'),
+            'status': adset['status'],
             'campaign_id': adset.get('campaign_id', ''),
             'campaign_name': adset.get('campaign', {}).get('name', ''),
-            'today': {'s': 0.0, 'l': 0, 'i': 0},
-            'last_2d': {'s': 0.0, 'l': 0, 'i': 0},
+            'today': today_stats.get(aid, zero),
+            'last_2d': two_days.get(aid, zero),
         }
-
-    if not raw_candidates:
-        return
-
-    now_poland = datetime.now(POLAND_TZ)
-    today_str = now_poland.strftime('%Y-%m-%d')
-    yesterday_str = (now_poland - timedelta(days=1)).strftime('%Y-%m-%d')
-    last_2d_time_range = json.dumps({'since': yesterday_str, 'until': today_str})
-    insights_endpoint = f"https://graph.facebook.com/{API_VER}/act_{acc_id}/insights"
-
-    insights_today = fetch_data(insights_endpoint, {
-        'level': 'adset',
-        'fields': 'adset_id,spend,actions,impressions',
-        'date_preset': 'today',
-        'action_attribution_windows': json.dumps(ATTRIBUTION_WINDOW),
-        'limit': 250,
-    }, f"today insights account {acc_id}")
-    for row in insights_today:
-        aid = row.get('adset_id')
-        if aid in raw_candidates:
-            raw_candidates[aid]['today']['s'] = float(row.get('spend', 0))
-            raw_candidates[aid]['today']['l'] = get_leads(row.get('actions', []))
-            raw_candidates[aid]['today']['i'] = int(row.get('impressions', 0))
-
-    insights_2d = fetch_data(insights_endpoint, {
-        'level': 'adset',
-        'fields': 'adset_id,spend,actions,impressions',
-        'time_range': last_2d_time_range,
-        'action_attribution_windows': json.dumps(ATTRIBUTION_WINDOW),
-        'limit': 250,
-    }, f"today+yesterday insights account {acc_id}")
-    for row in insights_2d:
-        aid = row.get('adset_id')
-        if aid in raw_candidates:
-            raw_candidates[aid]['last_2d']['s'] = float(row.get('spend', 0))
-            raw_candidates[aid]['last_2d']['l'] = get_leads(row.get('actions', []))
-            raw_candidates[aid]['last_2d']['i'] = int(row.get('impressions', 0))
 
     unknown_campaigns = set()
 
@@ -319,18 +207,9 @@ def process_offers_logic(acc_id, currency, events):
 
 def main():
     if not ACCESS_TOKEN:
-        print("❌ Помилка: FB_ACCESS_TOKEN не знайдено в змінних середовища!", flush=True)
-        return
+        raise RuntimeError('FB_ACCESS_TOKEN не знайдено в змінних середовища')
 
-    cooldown, cooldown_state = cooldown_active("main")
-    if cooldown:
-        print(
-            f"⏸️ FB Manager пропущено: Meta API cooldown до {cooldown_state.get('until')} "
-            f"| {cooldown_state.get('reason', '')}",
-            flush=True,
-        )
-        return
-
+    run = RuleRun('fb_manager', client, ACCOUNTS)
     now_poland = datetime.now(POLAND_TZ)
     is_heartbeat_window = (
         now_poland.hour == MANAGER_HEARTBEAT_HOUR
@@ -341,40 +220,26 @@ def main():
 
     all_events = []
     all_errors = []
-    rate_limited = False
 
     for acc_id, currency in ACCOUNTS.items():
+        if not run.allow(acc_id):
+            continue
         print(f"\n📊 Акаунт: {acc_id} ({currency})", flush=True)
         acc_events = []
         try:
             process_offers_logic(acc_id, currency, acc_events)
-            all_events.extend(f"Акаунт {acc_id} ({currency}):\n{e}" for e in acc_events)
+            run.results[acc_id] = 'complete'
         except MetaRateLimitError as e:
-            rate_limited = True
-            reason = f"Code {e.code}" + (f"/{e.subcode}" if e.subcode else "")
-            print(f" 🚨 {e}", flush=True)
-            try:
-                set_cooldown("main", reason, "fb_manager")
-            except Exception as guard_error:
-                print(f" ⚠️ Не вдалося зберегти API cooldown: {guard_error}", flush=True)
+            run.limit(acc_id, e)
             all_errors.append(f"Акаунт {acc_id} ({currency}): {esc(e)}")
         except Exception as e:
             err_msg = f"Акаунт {acc_id} ({currency}): {esc(e)}"
             print(f" ❌ Помилка під час обробки акаунта {acc_id}: {e}", flush=True)
             all_errors.append(err_msg)
 
-        if rate_limited:
-            print("⏸️ Решту акаунтів пропущено через Meta API cooldown.", flush=True)
-            break
+        all_events.extend(f"Акаунт {acc_id} ({currency}):\n{e}" for e in acc_events)
 
-    if not rate_limited:
-        try:
-            clear_after_success("main")
-        except Exception as guard_error:
-            print(f" ⚠️ Не вдалося очистити API cooldown: {guard_error}", flush=True)
-
-    print("\n✅ Моніторинг завершено.", flush=True)
-
+    run.finish()
     time_str = now_poland.strftime('%Y-%m-%d %H:%M')
     if all_errors:
         header = f"⚠️ <b>FB Manager: помилки</b> ({time_str})"
@@ -382,9 +247,12 @@ def main():
     elif all_events:
         header = f"🔔 <b>FB Manager: зміни</b> ({time_str})"
         send_telegram_lines(header, all_events)
-    elif is_heartbeat_window:
+    elif is_heartbeat_window and not run.blocked:
         send_telegram(f"✅ FB Manager живий, змін не було ({time_str})")
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    finally:
+        client.report()

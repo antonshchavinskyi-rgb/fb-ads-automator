@@ -24,12 +24,12 @@ class ReviveSplitTests(unittest.TestCase):
         self.assertEqual(set(ranges), {'idle', 'history', 'idle_label', 'history_label'})
 
     def test_recent_thresholds(self):
-        base = {'be': 10.0, 'recent_leads': 2, 'recent_spend': 19.98}
+        base = {'be': 10.0, 'recent_leads': 2, 'recent_spend': 19.0}
         self.assertTrue(recent.qualifies_recent(base)[0])
-        self.assertFalse(recent.qualifies_recent({**base, 'recent_spend': 20.0})[0])
-        one = {'be': 10.0, 'recent_leads': 1, 'recent_spend': 7.0}
+        self.assertFalse(recent.qualifies_recent({**base, 'recent_spend': 19.01})[0])
+        one = {'be': 10.0, 'recent_leads': 1, 'recent_spend': 8.5}
         self.assertTrue(recent.qualifies_recent(one)[0])
-        self.assertFalse(recent.qualifies_recent({**one, 'recent_spend': 7.01})[0])
+        self.assertFalse(recent.qualifies_recent({**one, 'recent_spend': 8.51})[0])
 
     def test_deep_thresholds_and_idle_guard(self):
         base = {'be': 10.0, 'hist_leads': 2, 'hist_spend': 16.0, 'idle_impressions': 0}
