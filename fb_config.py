@@ -1,4 +1,5 @@
 import re
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 # Meta / accounts
@@ -18,16 +19,16 @@ ACCOUNT_TIMEZONES = {
 }
 HISTORY_ACCOUNTS = {'1271459967771680': 'USD', **ACCOUNTS}
 
-# Єдина курсова константа для бізнес-логіки
+# Курс конвертує витрати USD та довідкові суми у звітах.
 USD_PLN_RATE = 4.15
 
-# Break-even CPL, USD
-OFFERS = {
-    'пла': 16.0,
-    'зол': 14.0,
-    'сер': 13.0,
-    'бро': 11.0,
-    'зал': 9.0,
+# Фіксована ціна беззбитковості за лід у PLN для кожної категорії.
+BE_PLN = {
+    'зал': Decimal('34.20'),
+    'бро': Decimal('41.80'),
+    'сер': Decimal('49.40'),
+    'зол': Decimal('53.20'),
+    'пла': Decimal('60.80'),
 }
 
 # Атрибуція лідів у Meta Insights
@@ -96,8 +97,33 @@ REVIVE_DEEP_CAP_PER_OFFER = 10
 REVIVE_DEEP_CAP_PER_CATALOG_CAMPAIGN = 10
 
 
-def currency_rate(currency: str) -> float:
-    return USD_PLN_RATE if currency == 'PLN' else 1.0
+def pln_per_unit(currency: str) -> Decimal:
+    if currency == 'PLN':
+        return Decimal(1)
+    if currency == 'USD':
+        rate = Decimal(str(USD_PLN_RATE))
+        if rate.is_finite() and rate > 0:
+            return rate
+        raise ValueError('USD_PLN_RATE має бути додатним числом')
+    raise ValueError(f'Непідтримувана валюта акаунта: {currency}')
+
+
+def to_pln(amount, currency: str) -> Decimal:
+    """Convert an account amount once. Only displayed values are rounded."""
+    amount = Decimal(str(amount))
+    if not amount.is_finite():
+        raise ValueError('Некоректна сума витрат')
+    return amount * pln_per_unit(currency)
+
+
+def from_pln(amount, currency: str) -> Decimal:
+    """For reporting monetary amounts in their original units."""
+    return Decimal(str(amount)) / pln_per_unit(currency)
+
+
+def threshold_pln(be, factor) -> Decimal:
+    """Preserve strict/inclusive boundaries, even for fractional grosz thresholds."""
+    return Decimal(str(be)) * Decimal(str(factor))
 
 
 def currency_symbol(currency: str) -> str:
@@ -125,7 +151,7 @@ def parse_campaign_name(campaign_name: str) -> dict:
 
     catalog_markers = {'ктг', 'каталог'}
     is_catalog = any(p in catalog_markers for p in parts)
-    category_hits = [p for p in parts if p in OFFERS]
+    category_hits = [p for p in parts if p in BE_PLN]
     unique_categories = list(dict.fromkeys(category_hits))
 
     if not unique_categories:

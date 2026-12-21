@@ -157,8 +157,8 @@ class RuleTests(unittest.TestCase):
 
     def test_hygiene_low_delivery_independent_of_no_impressions(self):
         adset = dict(group('a'), created_time='2020-01-01T00:00:00+0000')
-        for spend, leads, pause in [(3.59, 0, True), (3.6, 0, False), (0, 1, False)]:
-            with patch.dict(hygiene.ACCOUNTS, {'acc': 'USD'}), \
+        for spend, leads, pause in [(13.67, 0, True), (13.68, 0, False), (0, 1, False)]:
+            with patch.dict(hygiene.ACCOUNTS, {'acc': 'PLN'}), \
                     patch.object(hygiene, 'fetch_data', side_effect=[
                         [adset], [row('a', impressions=5)], [row('a', spend, leads)], []]), \
                     patch.object(hygiene, 'change_entity_status', return_value=True) as change:

@@ -7,12 +7,13 @@ import time
 import html
 from collections import defaultdict
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 from fb_api_guard import MetaRateLimitError, cooldown_active, set_cooldown, clear_after_success
 
 from fb_config import (
     ACCOUNTS,
-    OFFERS,
+    BE_PLN,
     API_VER,
     POLAND_TZ,
     ATTRIBUTION_WINDOW,
@@ -23,7 +24,8 @@ from fb_config import (
     REVIVE_DEEP_ONE_CPL_FACTOR,
     REVIVE_DEEP_CAP_PER_OFFER,
     REVIVE_DEEP_CAP_PER_CATALOG_CAMPAIGN,
-    currency_rate,
+    threshold_pln,
+    to_pln,
     currency_symbol,
     parse_campaign_name,
 )
@@ -320,7 +322,6 @@ def get_account_state(acc_id, currency, time_ranges, errors, warnings):
                 raw_candidates[aid]['idle_impressions'] = int(row.get('impressions', 0))
 
     candidates = {}
-    rate = currency_rate(currency)
     unknown_campaigns = set()
 
     for aid, raw in raw_candidates.items():
@@ -350,7 +351,8 @@ def get_account_state(acc_id, currency, time_ranges, errors, warnings):
         category = parsed['category']
         candidates[aid] = {
             'account_id': acc_id,
-            'currency': currency,
+            'account_currency': currency,
+            'currency': 'PLN',
             'adset_id': aid,
             'adset_name': raw['adset_name'],
             'campaign_id': raw['campaign_id'],
@@ -358,9 +360,9 @@ def get_account_state(acc_id, currency, time_ranges, errors, warnings):
             'offer_id': parsed['offer_id'],
             'category': category,
             'is_catalog': parsed['is_catalog'],
-            'be': OFFERS[category] * rate,
+            'be': BE_PLN[category],
             'idle_impressions': raw['idle_impressions'],
-            'hist_spend': raw['hist_spend'],
+            'hist_spend': to_pln(raw['hist_spend'], currency),
             'hist_leads': raw['hist_leads'],
             'hist_impressions': raw['hist_impressions'],
         }
@@ -395,11 +397,11 @@ def qualifies_deep(candidate):
     if leads <= 0:
         return False, 0.0
 
-    cpl = spend / leads
+    cpl = Decimal(str(spend)) / leads
     if leads >= 2:
-        return cpl <= be * REVIVE_DEEP_TWO_PLUS_CPL_FACTOR, cpl
+        return cpl <= threshold_pln(be, REVIVE_DEEP_TWO_PLUS_CPL_FACTOR), cpl
     if leads == 1:
-        return cpl <= be * REVIVE_DEEP_ONE_CPL_FACTOR, cpl
+        return cpl <= threshold_pln(be, REVIVE_DEEP_ONE_CPL_FACTOR), cpl
     return False, cpl
 
 

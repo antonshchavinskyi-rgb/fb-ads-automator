@@ -10,7 +10,7 @@ from fb_meta import IncompatibleRanges, MetaAPIError, MetaClient, PAGE_SIZE, act
 from fb_config import (
     ACCOUNTS,
     ACCOUNT_TIMEZONES,
-    OFFERS,
+    BE_PLN,
     API_VER,
     POLAND_TZ,
     ATTRIBUTION_WINDOW,
@@ -20,7 +20,8 @@ from fb_config import (
     MANAGER_TWO_DAY_RULE_START_HOUR,
     MANAGER_HEARTBEAT_HOUR,
     MANAGER_HEARTBEAT_MINUTE_MAX,
-    currency_rate,
+    threshold_pln,
+    to_pln,
     currency_symbol,
     parse_campaign_name,
 )
@@ -161,8 +162,7 @@ def process_offers_logic(acc_id, currency, events):
     Manager працює лише з адсетами, у яких є релевантна активність сьогодні/вчора.
     Це прибирає шум від старих кампаній і не генерує UNKNOWN-попередження для архівного сміття.
     """
-    rate = currency_rate(currency)
-    sym = currency_symbol(currency)
+    sym = currency_symbol('PLN')
 
     client.account = acc_id
     now_poland = datetime.now(POLAND_TZ)
@@ -194,10 +194,10 @@ def process_offers_logic(acc_id, currency, events):
     unknown_campaigns = set()
 
     for aid, raw in raw_candidates.items():
-        s_today = raw['today']['s']
+        s_today = to_pln(raw['today']['s'], currency)
         l_today = raw['today']['l']
         i_today = raw['today']['i']
-        s_2d = raw['last_2d']['s']
+        s_2d = to_pln(raw['last_2d']['s'], currency)
         l_2d = raw['last_2d']['l']
         i_2d = raw['last_2d']['i']
 
@@ -220,10 +220,10 @@ def process_offers_logic(acc_id, currency, events):
             continue
 
         tag = parsed['category']
-        base_cpl = OFFERS[tag]
-        target_cpl = base_cpl * rate * MANAGER_TARGET_CPL_FACTOR
-        limit_no_leads = base_cpl * rate * MANAGER_NO_LEAD_FACTOR
-        limit_high_cpl = base_cpl * rate * MANAGER_HIGH_SPEND_FACTOR
+        base_cpl = BE_PLN[tag]
+        target_cpl = threshold_pln(base_cpl, MANAGER_TARGET_CPL_FACTOR)
+        limit_no_leads = threshold_pln(base_cpl, MANAGER_NO_LEAD_FACTOR)
+        limit_high_cpl = threshold_pln(base_cpl, MANAGER_HIGH_SPEND_FACTOR)
         cpl_today = s_today / l_today if l_today > 0 else 0.0
 
         action = None

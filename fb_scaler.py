@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from fb_config import (
     ACCOUNTS,
     ATTRIBUTION_WINDOW,
-    OFFERS,
+    BE_PLN,
     POLAND_TZ,
     SCALER_ACCOUNT_CAP,
     SCALER_BID_DUPLICATE_MULTIPLIER,
@@ -27,7 +27,9 @@ from fb_config import (
     SCALER_START_HOUR,
     SCALER_START_MINUTE_FROM,
     SCALER_START_MINUTE_TO,
-    currency_rate,
+    from_pln,
+    pln_per_unit,
+    to_pln,
     parse_campaign_name,
 )
 
@@ -406,7 +408,7 @@ def load_account_snapshot(account_id, currency, run_date):
         "account_id": str(account_id),
         "account_name": account.get("name") or f"Account {account_id}",
         "currency": currency,
-        "rate": currency_rate(currency),
+        "pln_per_unit": float(pln_per_unit(currency)),
         "adsets": adsets,
         "stats": stats,
     }
@@ -428,7 +430,6 @@ def build_offer_totals(snapshots):
     conflicts = defaultdict(set)
 
     for snapshot in snapshots:
-        rate = snapshot["rate"]
         for adset in snapshot["adsets"]:
             campaign = adset.get("campaign") or {}
             parsed = parse_campaign_name(campaign.get("name", ""))
@@ -444,27 +445,27 @@ def build_offer_totals(snapshots):
             item = totals.setdefault(offer_id, {
                 "offer_id": offer_id,
                 "category": category,
-                "spend_usd": 0.0,
+                "spend_pln": 0,
                 "leads": 0,
                 "category_conflict": False,
             })
-            item["spend_usd"] += stats["spend"] / rate
+            item["spend_pln"] += to_pln(stats["spend"], snapshot["currency"])
             item["leads"] += stats["leads"]
 
     for offer_id, item in totals.items():
         item["category_conflict"] = len(conflicts[offer_id]) > 1
         item["categories_seen"] = sorted(conflicts[offer_id])
-        item["be_usd"] = OFFERS[item["category"]]
-        item["cpl_usd"] = (
-            item["spend_usd"] / item["leads"]
-            if item["leads"] > 0
-            else None
-        )
-        item["cpl_ratio"] = (
-            item["cpl_usd"] / item["be_usd"]
-            if item["cpl_usd"] is not None
-            else None
-        )
+        be = BE_PLN[item["category"]]
+        spend = item["spend_pln"]
+        cpl = spend / item["leads"] if item["leads"] else None
+        item["cpl_ratio"] = float(cpl / be) if cpl is not None else None
+        item["be_pln"] = float(be)
+        item["spend_pln"] = float(spend)
+        item["cpl_pln"] = float(cpl) if cpl is not None else None
+        # Keep USD fields for consumers of earlier plan exports.
+        item["be_usd"] = float(from_pln(be, "USD"))
+        item["spend_usd"] = float(from_pln(spend, "USD"))
+        item["cpl_usd"] = float(from_pln(cpl, "USD")) if cpl is not None else None
 
     return totals
 
@@ -477,7 +478,6 @@ def build_plan(snapshots, run_date):
     mismatches = []
 
     for snapshot in snapshots:
-        rate = snapshot["rate"]
         all_names = [row.get("name", "") for row in snapshot["adsets"]]
         for adset in snapshot["adsets"]:
             source_id = str(adset.get("id") or "")
@@ -535,14 +535,16 @@ def build_plan(snapshots, run_date):
                 })
                 continue
 
-            be_account = OFFERS[parsed["category"]] * rate
+            be = BE_PLN[parsed["category"]]
+            be_account = float(from_pln(be, snapshot["currency"]))
+            source_spend_pln = to_pln(stats["spend"], snapshot["currency"])
             source_cpl = (
                 stats["spend"] / stats["leads"]
                 if stats["leads"] > 0
                 else None
             )
             source_ratio = (
-                source_cpl / be_account if source_cpl is not None else None
+                float(source_spend_pln / stats["leads"] / be) if stats["leads"] else None
             )
             calc = calculate_requested_duplicates(
                 stats["leads"],
@@ -557,6 +559,8 @@ def build_plan(snapshots, run_date):
                         "offer_id": parsed["offer_id"],
                         "category": parsed["category"],
                         "be_usd": offer["be_usd"],
+                        "be_pln": offer["be_pln"],
+                        "offer_cpl_pln": offer["cpl_pln"],
                         "source_leads": stats["leads"],
                         "source_cpl_ratio": source_ratio,
                         "offer_cpl_usd": offer["cpl_usd"],
@@ -585,6 +589,11 @@ def build_plan(snapshots, run_date):
                 "offer_id": parsed["offer_id"],
                 "category": parsed["category"],
                 "be_account_currency": be_account,
+                "be_pln": float(be),
+                "source_spend_pln": float(source_spend_pln),
+                "source_cpl_pln": float(source_spend_pln / stats["leads"]),
+                "offer_spend_pln": offer["spend_pln"],
+                "offer_cpl_pln": offer["cpl_pln"],
                 "source_spend": stats["spend"],
                 "source_leads": stats["leads"],
                 "source_cpl": source_cpl,
@@ -612,6 +621,8 @@ def build_plan(snapshots, run_date):
             "offer_cpl_usd": row["offer_cpl_usd"],
             "offer_cpl_ratio": row["offer_cpl_ratio"],
             "be_usd": row["be_usd"],
+            "be_pln": row["be_pln"],
+            "offer_cpl_pln": row["offer_cpl_pln"],
             "source_candidates": 0,
             "blocked_duplicates": 0,
             "accounts": [],
@@ -881,7 +892,7 @@ def plan_summary(plan, mode, execution=None):
             "\n"
             f"🚫 <b>{esc(item['offer_id'])}</b> • offer "
             f"{item['offer_cpl_ratio']:.3f}×BE\n"
-            f"CPL ${item['offer_cpl_usd']:.2f} • BE ${item['be_usd']:.2f}\n"
+            f"CPL {item['offer_cpl_pln']:.2f} zł • BE {item['be_pln']:.2f} zł\n"
             f"Accounts: {esc(account_labels)}\n"
             f"sources {item['source_candidates']} • "
             f"blocked duplicates {item['blocked_duplicates']}\n"

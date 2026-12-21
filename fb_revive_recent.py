@@ -5,19 +5,21 @@ import json
 import html
 from collections import defaultdict
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 from fb_api_guard import MetaRateLimitError, RuleRun
 from fb_meta import BackgroundWindowClosed, MetaClient, PAGE_SIZE, activity, by_adsets
 from fb_config import (
     ACCOUNTS,
-    OFFERS,
+    BE_PLN,
     API_VER,
     POLAND_TZ,
     ATTRIBUTION_WINDOW,
     REVIVE_DRY_RUN,
     REVIVE_RECENT_TWO_PLUS_CPL_FACTOR,
     REVIVE_RECENT_ONE_CPL_FACTOR,
-    currency_rate,
+    threshold_pln,
+    to_pln,
     currency_symbol,
     parse_campaign_name,
 )
@@ -149,7 +151,6 @@ def get_account_state(acc_id, currency, time_ranges, errors, warnings):
         }
 
     candidates = {}
-    rate = currency_rate(currency)
     unknown_campaigns = set()
 
     for aid, raw in raw_candidates.items():
@@ -178,7 +179,8 @@ def get_account_state(acc_id, currency, time_ranges, errors, warnings):
         category = parsed['category']
         candidates[aid] = {
             'account_id': acc_id,
-            'currency': currency,
+            'account_currency': currency,
+            'currency': 'PLN',
             'adset_id': aid,
             'adset_name': raw['adset_name'],
             'campaign_id': raw['campaign_id'],
@@ -186,8 +188,8 @@ def get_account_state(acc_id, currency, time_ranges, errors, warnings):
             'offer_id': parsed['offer_id'],
             'category': category,
             'is_catalog': parsed['is_catalog'],
-            'be': OFFERS[category] * rate,
-            'recent_spend': raw['recent_spend'],
+            'be': BE_PLN[category],
+            'recent_spend': to_pln(raw['recent_spend'], currency),
             'recent_leads': raw['recent_leads'],
             'recent_impressions': raw['recent_impressions'],
         }
@@ -211,11 +213,11 @@ def qualifies_recent(candidate):
     if leads <= 0:
         return False, 0.0
 
-    cpl = spend / leads
+    cpl = Decimal(str(spend)) / leads
     if leads >= 2:
-        return cpl <= be * REVIVE_RECENT_TWO_PLUS_CPL_FACTOR, cpl
+        return cpl <= threshold_pln(be, REVIVE_RECENT_TWO_PLUS_CPL_FACTOR), cpl
     if leads == 1:
-        return cpl <= be * REVIVE_RECENT_ONE_CPL_FACTOR, cpl
+        return cpl <= threshold_pln(be, REVIVE_RECENT_ONE_CPL_FACTOR), cpl
     return False, cpl
 
 

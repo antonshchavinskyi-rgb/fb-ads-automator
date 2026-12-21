@@ -1,4 +1,6 @@
+import json
 import unittest
+from unittest.mock import patch
 
 import fb_scaler as scaler
 
@@ -160,13 +162,14 @@ class ScalerBusinessLogicTests(unittest.TestCase):
         self.assertGreaterEqual(abs(fraction), 0.005)
         self.assertLessEqual(abs(fraction), 0.010)
 
+    @patch('fb_config.USD_PLN_RATE', 4.15)
     def test_build_plan_aggregates_offer_across_currencies(self):
         snapshots = [
             {
                 "account_id": "usd",
                 "account_name": "USD Shop",
                 "currency": "USD",
-                "rate": 1.0,
+                "pln_per_unit": 4.15,
                 "adsets": [{
                     "id": "100",
                     "name": "creative / фб моб кос",
@@ -192,7 +195,7 @@ class ScalerBusinessLogicTests(unittest.TestCase):
                 "account_id": "pln",
                 "account_name": "PLN Shop",
                 "currency": "PLN",
-                "rate": 3.8,
+                "pln_per_unit": 1.0,
                 "adsets": [{
                     "id": "200",
                     "name": "other / фб моб кос",
@@ -217,9 +220,12 @@ class ScalerBusinessLogicTests(unittest.TestCase):
         ]
         plan = scaler.build_plan(snapshots, "2026-08-13")
         offer = plan["offer_totals"]["1389"]
-        self.assertAlmostEqual(offer["spend_usd"], 18.0)
+        json.dumps(plan)
+        self.assertEqual(offer["be_pln"], 34.20)
+        self.assertEqual(offer["spend_pln"], 71.55)
+        self.assertAlmostEqual(offer["spend_usd"], 71.55 / 4.15)
         self.assertEqual(offer["leads"], 4)
-        self.assertAlmostEqual(offer["cpl_ratio"], 0.5)
+        self.assertAlmostEqual(offer["cpl_ratio"], 71.55 / (4 * 34.20))
         self.assertEqual(len(plan["candidates"]), 2)
         self.assertEqual(plan["planned_new_duplicates"], 6)
         self.assertEqual(
@@ -236,7 +242,7 @@ class ScalerBusinessLogicTests(unittest.TestCase):
             "account_id": "1",
             "account_name": "Blocked Shop",
             "currency": "USD",
-            "rate": 1.0,
+            "pln_per_unit": 4.15,
             "adsets": [{
                 "id": "250",
                 "name": "creative / кос",
@@ -285,7 +291,7 @@ class ScalerBusinessLogicTests(unittest.TestCase):
         snapshot = {
             "account_id": "1",
             "currency": "USD",
-            "rate": 1.0,
+            "pln_per_unit": 4.15,
             "adsets": [{
                 "id": "300",
                 "name": "catalog creative / кос",

@@ -9,7 +9,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from fb_config import HISTORY_ACCOUNTS as ACCOUNTS, ATTRIBUTION_WINDOW, OFFERS, POLAND_TZ, currency_rate
+from fb_config import HISTORY_ACCOUNTS as ACCOUNTS, ATTRIBUTION_WINDOW, BE_PLN, POLAND_TZ, from_pln, to_pln
 
 API_VER = os.environ.get("FB_API_VER", "v25.0")
 ACCESS_TOKEN = os.environ.get("FB_ACCESS_TOKEN") or os.environ.get("FB_SCALER_ACCESS_TOKEN")
@@ -17,7 +17,7 @@ HISTORY_DAYS = int(os.environ.get("HISTORY_DAYS", "365"))
 CHUNK_DAYS = int(os.environ.get("HISTORY_CHUNK_DAYS", "30"))
 OUT_DIR = Path(os.environ.get("HISTORY_OUT_DIR", "history_export"))
 
-CATEGORY_TOKENS = set(OFFERS.keys())
+CATEGORY_TOKENS = set(BE_PLN)
 CATALOG_MARKERS = {"ктг", "каталог"}
 
 
@@ -205,14 +205,16 @@ def enrich_row(row, currency, adset_meta, category_map, conflicts):
     else:
         category = None
 
-    be_usd = OFFERS.get(category) if category else None
-    rate = currency_rate(currency)
-    be_account_currency = be_usd * rate if be_usd is not None else None
+    be_pln = BE_PLN.get(category)
+    be_usd = float(from_pln(be_pln, 'USD')) if be_pln is not None else None
+    be_account_currency = float(from_pln(be_pln, currency)) if be_pln is not None else None
 
     spend = float(row.get("spend", 0) or 0)
     leads = get_leads(row.get("actions"))
     cpl = spend / leads if leads > 0 else None
-    cpl_be = cpl / be_account_currency if cpl is not None and be_account_currency else None
+    spend_pln = to_pln(spend, currency)
+    cpl_pln = spend_pln / leads if leads else None
+    cpl_be = float(cpl_pln / be_pln) if cpl_pln is not None and be_pln else None
 
     bid_amount_raw = meta.get("bid_amount")
     daily_budget_raw = meta.get("daily_budget")
@@ -264,6 +266,9 @@ def enrich_row(row, currency, adset_meta, category_map, conflicts):
         "cpl": cpl if cpl is not None else "",
         "cpl_be": cpl_be if cpl_be is not None else "",
         "metadata_note": "bid/budget/status are current object metadata, not guaranteed historical values",
+        "be_pln": float(be_pln) if be_pln is not None else "",
+        "spend_pln": float(spend_pln),
+        "cpl_pln": float(cpl_pln) if cpl_pln is not None else "",
     }
 
 
@@ -309,8 +314,13 @@ def aggregate_adsets(daily_rows):
         leads = item["leads"]
         spend = item["spend"]
         item["cpl"] = spend / leads if leads else ""
-        be = float(item["be_account_currency"]) if item["be_account_currency"] not in ("", None) else None
-        item["cpl_be"] = (item["cpl"] / be) if item["cpl"] != "" and be else ""
+        be = BE_PLN.get(item["category"])
+        spend_pln = to_pln(spend, item["currency"])
+        cpl_pln = spend_pln / leads if leads else None
+        item["be_pln"] = float(be) if be else ""
+        item["spend_pln"] = float(spend_pln)
+        item["cpl_pln"] = float(cpl_pln) if cpl_pln is not None else ""
+        item["cpl_be"] = float(cpl_pln / be) if cpl_pln is not None and be else ""
         item["ctr_calc"] = (item["clicks"] / item["impressions"] * 100) if item["impressions"] else ""
         item["cpm_calc"] = (spend / item["impressions"] * 1000) if item["impressions"] else ""
         item["metadata_note"] = "bid/budget are current object metadata, not guaranteed historical values"

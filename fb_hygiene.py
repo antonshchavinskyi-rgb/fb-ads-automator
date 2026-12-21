@@ -11,7 +11,7 @@ from fb_api_guard import MetaRateLimitError, RuleRun
 from fb_meta import BackgroundWindowClosed, MetaClient, PAGE_SIZE, MetaAPIError
 from fb_config import (
     ACCOUNTS,
-    OFFERS,
+    BE_PLN,
     API_VER,
     POLAND_TZ,
     ATTRIBUTION_WINDOW,
@@ -19,7 +19,8 @@ from fb_config import (
     HYGIENE_NO_IMPRESSIONS_DAYS,
     HYGIENE_LOW_DELIVERY_DAYS,
     HYGIENE_LOW_DELIVERY_FACTOR,
-    currency_rate,
+    threshold_pln,
+    to_pln,
     currency_symbol,
     parse_campaign_name,
 )
@@ -360,8 +361,7 @@ def process_hygiene_logic(acc_id, events, errors):
     min_age_seconds = HYGIENE_MIN_AGE_DAYS * 24 * 60 * 60
     date_preset = f"last_{HYGIENE_NO_IMPRESSIONS_DAYS}d"
     currency = ACCOUNTS[acc_id]
-    rate = currency_rate(currency)
-    sym = currency_symbol(currency)
+    sym = currency_symbol('PLN')
 
     # LOW DELIVERY: два повні попередні календарні дні за Europe/Warsaw.
     today_poland = datetime.now(POLAND_TZ).date()
@@ -455,14 +455,14 @@ def process_hygiene_logic(acc_id, events, errors):
 
         parsed = parse_campaign_name(adset.get('campaign', {}).get('name', ''))
         category = parsed.get('category')
-        if category not in OFFERS:
+        if category not in BE_PLN:
             continue
 
         low_candidates[aid] = {
             'name': adset.get('name', ''),
             'campaign_id': adset.get('campaign_id', ''),
             'campaign_name': adset.get('campaign', {}).get('name', ''),
-            'be': OFFERS[category] * rate,
+            'be': BE_PLN[category],
             'spend': 0.0,
             'leads': 0,
         }
@@ -491,11 +491,11 @@ def process_hygiene_logic(acc_id, events, errors):
             for row in low_insights:
                 aid = row.get('adset_id')
                 if aid in low_candidates:
-                    low_candidates[aid]['spend'] = float(row.get('spend', 0))
+                    low_candidates[aid]['spend'] = to_pln(row.get('spend', 0), currency)
                     low_candidates[aid]['leads'] = get_leads(row.get('actions', []))
 
             for aid, meta in low_candidates.items():
-                limit = meta['be'] * HYGIENE_LOW_DELIVERY_FACTOR
+                limit = threshold_pln(meta['be'], HYGIENE_LOW_DELIVERY_FACTOR)
                 if meta['leads'] == 0 and meta['spend'] < limit:
                     if pause(aid):
                         print(
