@@ -1,11 +1,8 @@
 {
   "channel": "main",
-  "set_at": "2026-12-22T02:07:34.039545+00:00",
-  "until": "2026-12-22T02:15:00+00:00",
-  "reason": "Code 17/2446079",
-  "triggered_by": "fb_hygiene",
-  "strikes": 1,
-  "account": "1732457457319086",
-  "edge": "ads",
+  "until": null,
+  "recovered_at": "2026-12-22T02:15:37.551886+00:00",
+  "previous_reason": "Code 17/2446079",
+  "previous_triggered_by": "fb_hygiene",
   "accounts": {}
 }
