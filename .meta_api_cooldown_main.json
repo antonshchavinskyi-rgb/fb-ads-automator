@@ -1,8 +1,11 @@
 {
   "channel": "main",
-  "until": null,
-  "recovered_at": "2026-12-23T20:30:50.398441+00:00",
-  "previous_reason": "Code 17/2446079",
-  "previous_triggered_by": "fb_manager",
+  "set_at": "2026-12-23T21:15:44.151479+00:00",
+  "until": "2026-12-23T21:30:00+00:00",
+  "reason": "Code 17/2446079",
+  "triggered_by": "fb_manager",
+  "strikes": 1,
+  "account": "1732457457319086",
+  "edge": "adsets",
   "accounts": {}
 }
