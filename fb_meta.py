@@ -15,6 +15,7 @@ from fb_config import API_VER
 # This is a list-edge filter, not Graph's multi-ID lookup (charged per ID).
 ID_CHUNK = 100
 PAGE_SIZE = 500
+DEFAULT_TIMEOUT = 25
 FILTER_BY_ACTIVITY = os.getenv('FB_FILTER_BY_ACTIVITY', '1') != '0'
 
 
@@ -80,9 +81,12 @@ def _usage(headers, account, kind):
 
 class MetaClient:
     """One sequential rules process. Counts actual pages, retries and status writes."""
-    def __init__(self, token, before_request=None):
+    def __init__(self, token, before_request=None, *, insights_timeout=DEFAULT_TIMEOUT,
+                 retry_read_timeouts=False):
         self.token = token
         self.before_request = before_request
+        self.insights_timeout = insights_timeout
+        self.retry_read_timeouts = retry_read_timeouts
         self.account = ''
         self.calls = defaultdict(Counter)
         self.pages = defaultdict(Counter)
@@ -99,9 +103,20 @@ class MetaClient:
                 'peak_pct': self.peaks[account], 'retries': self.retry_counts[account],
             }, sort_keys=True), flush=True)
 
+    def _retry_read(self, attempt, data, edge, delay, reason):
+        # One retry per GET page, sharing the existing two-retry budget for the run.
+        if data is not None or attempt or delay or self.retries >= 2:
+            return False
+        self.retry_counts[self.account] += 1
+        self.retries += 1
+        print(f'META_RETRY account={self.account} edge={edge} reason={reason}', flush=True)
+        time.sleep(2)
+        return True
+
     def _request(self, url, context, edge, data=None):
-        operation = 'POST status' if data else 'GET ' + edge
+        operation = 'POST status' if data is not None else 'GET ' + edge
         kind = 'ads_insights' if edge == 'insights' else 'ads_management'
+        timeout = self.insights_timeout if data is None and edge == 'insights' else DEFAULT_TIMEOUT
         for attempt in range(2):
             if self.before_request:
                 self.before_request()
@@ -110,13 +125,21 @@ class MetaClient:
             time.sleep(0.1)
             req = urllib.request.Request(url, data=data, headers={'Authorization': f'Bearer {self.token}'})
             self.calls[self.account][operation] += 1
+            headers = None
             try:
-                with urllib.request.urlopen(req, timeout=25) as response:
+                with urllib.request.urlopen(req, timeout=timeout) as response:
                     status, headers = response.status, response.headers
                     raw = response.read()
             except urllib.error.HTTPError as exc:
                 status, headers, raw = exc.code, exc.headers, exc.read()
-            except (OSError, TimeoutError) as exc:
+            except OSError as exc:
+                # urlopen wraps connection timeouts, while read() can raise directly.
+                cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                if self.retry_read_timeouts and isinstance(cause, TimeoutError):
+                    _, delay = _usage(headers, self.account, kind)
+                    if self._retry_read(attempt, data, edge, delay, 'timeout'):
+                        continue
+                    raise RuntimeError(f'Meta {context}: TimeoutError') from None
                 raise RuntimeError(f'Meta {context}: {type(exc).__name__}') from None
 
             usage, delay = _usage(headers, self.account, kind)
@@ -141,12 +164,8 @@ class MetaClient:
                 exc.edge = edge
                 exc.usage = usage
                 raise exc
-            # One limited retry for transient reads only. Never replay an uncertain POST.
-            if (not data and not attempt and not delay and self.retries < 2
-                    and (status in (502, 503, 504) or code == 2)):
-                self.retry_counts[self.account] += 1
-                self.retries += 1
-                time.sleep(2)
+            if ((status in (502, 503, 504) or code == 2)
+                    and self._retry_read(attempt, data, edge, delay, 'transient')):
                 continue
             raise MetaAPIError(context, status, code, sub)
 

@@ -4,7 +4,7 @@ import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, Mock, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 import fb_api_guard as guard
 import fb_config as config
@@ -77,6 +77,60 @@ class RuleTests(unittest.TestCase):
         calls, changes, _ = self.manager_run(2, [row('zero')], [], [])
         self.assertEqual(len(calls), 2)
         self.assertFalse(changes)
+
+    def test_manager_category_only_warns_once_and_checks_every_group(self):
+        name = 'бро - всі товари - шаблон - конв - нп - бід'
+        # Other scripts that group by offer still require a complete name.
+        self.assertFalse(config.parse_campaign_name(name)['valid'])
+        groups = [group('empty'), group('costly'), group('late', 'PAUSED'), group('yday')]
+        for g in groups:
+            g['campaign_id'] = 'common'
+            g['campaign']['name'] = name
+        today = [row('empty', 10), row('costly', 16, 1), row('late', 7, 1)]
+        both = today + [row('yday', 10)]
+        for hour in (9, 10):
+            reads, changes, events = self.manager_run(hour, today, both, groups)
+            expected = {('empty', 'PAUSED'), ('costly', 'PAUSED'), ('late', 'ACTIVE')}
+            if hour == 10:
+                expected.add(('yday', 'PAUSED'))
+            self.assertEqual(changes, expected)
+            self.assertEqual(len(reads), 3)
+            warnings = [e for e in events if '⚠' in e]
+            self.assertEqual(len(warnings), 1)
+            for part in ('ID офера', 'ктг', 'каталог', 'БРО', '41.80', 'common'):
+                self.assertIn(part, warnings[0])
+            self.assertNotIn('пропуст', warnings[0])
+
+    def test_manager_category_only_warning_without_status_change(self):
+        groups = [group('a'), group('b')]
+        for g in groups:
+            g['campaign']['name'] = 'БРО — <шаблон> & товари - бро'
+        metrics = [row('a', impressions=1), row('b', impressions=1)]
+        _, changes, events = self.manager_run(11, metrics, metrics, groups)
+        self.assertFalse(changes)
+        self.assertEqual(len(events), 2)  # Same name, different campaign IDs.
+        self.assertTrue(all('&lt;шаблон&gt; &amp; товари' in e for e in events))
+
+    def test_manager_missing_or_ambiguous_category_is_still_skipped(self):
+        names = ['бр - всі товари', 'брошура - тест', '1234 - ктг', 'бро - сер', '1234 - зал - зол']
+        groups = [group(str(i)) for i in range(len(names))]
+        for g, name in zip(groups, names):
+            g['campaign']['name'] = name
+        metrics = [row(g['id'], 50) for g in groups]
+        _, changes, events = self.manager_run(11, metrics, metrics, groups)
+        self.assertFalse(changes)
+        self.assertEqual(len(events), len(names))
+        self.assertTrue(all('UNKNOWN' in e and 'пропустив' in e for e in events))
+
+    def test_manager_valid_names_keep_working_without_warnings(self):
+        names = ['1234 - бро', 'бро - КТГ - всі товари', 'бро - каталог - всі товари']
+        groups = [group(str(i)) for i in range(len(names))]
+        for g, name in zip(groups, names):
+            g['campaign']['name'] = name
+        metrics = [row(g['id'], 10) for g in groups]
+        _, changes, events = self.manager_run(11, metrics, metrics, groups)
+        self.assertEqual(changes, {(g['id'], 'PAUSED') for g in groups})
+        self.assertFalse(any('⚠' in e for e in events))
 
     def test_failed_second_window_no_changes(self):
         with patch.object(manager, 'fetch_data', side_effect=[[row('a', 20)], RuntimeError()]), \
@@ -180,6 +234,93 @@ class TransportTests(unittest.TestCase):
         response.__enter__.return_value = response
         response.read.return_value = json.dumps(body).encode()
         return response
+
+    def manager_client(self):
+        return meta.MetaClient('offline', insights_timeout=manager.client.insights_timeout,
+                               retry_read_timeouts=manager.client.retry_read_timeouts)
+
+    def test_manager_timeout_retries_only_the_failed_insights_page(self):
+        client = self.manager_client()
+        acc = next(iter(config.ACCOUNTS))
+        second = self.url.replace('adsets', 'insights') + '?after=second'
+        now = datetime(2026, 12, 25, 10, tzinfo=config.POLAND_TZ)
+        daily = dict(row('a', 20), date_start='2026-12-25', date_stop='2026-12-25')
+        total = dict(daily, date_start='2026-12-24')
+        interrupted = self.page({})
+        interrupted.read.side_effect = TimeoutError()
+        replies = [self.page({'data': [daily], 'paging': {'next': second}}), interrupted,
+                   self.page({'data': [total]}), self.page({'data': [group('a')]})]
+        with patch.object(manager, 'client', client), patch.object(manager, 'datetime') as clock, \
+                patch.object(meta.urllib.request, 'urlopen', side_effect=replies) as http, \
+                patch.object(manager, 'change_entity_status', return_value=True) as change:
+            clock.now.return_value = now
+            manager.process_offers_logic(acc, 'USD', [])
+            change.assert_called_once_with('a', 'PAUSED')
+        calls = http.call_args_list
+        self.assertEqual([call.kwargs['timeout'] for call in calls], [60, 60, 60, 25])
+        self.assertEqual([call.args[0].full_url for call in calls[1:3]], [second, second])
+        self.assertEqual(client.retry_counts[acc], 1)
+        self.assertEqual(client.calls[acc]['GET insights'], 3)
+        self.assertEqual(client.pages[acc]['insights'], 2)
+
+    def test_manager_two_timeouts_discard_previous_page_and_stop(self):
+        client = self.manager_client()
+        acc = next(iter(config.ACCOUNTS))
+        second = self.url.replace('adsets', 'insights') + '?after=second'
+        replies = [self.page({'data': [row('a', 20)], 'paging': {'next': second}}),
+                   URLError(TimeoutError()), TimeoutError()]
+        with patch.object(manager, 'client', client), \
+                patch.object(meta.urllib.request, 'urlopen', side_effect=replies) as http, \
+                patch.object(manager, 'change_entity_status') as change:
+            with self.assertRaisesRegex(RuntimeError, 'TimeoutError'):
+                manager.process_offers_logic(acc, 'USD', [])
+            change.assert_not_called()
+        self.assertEqual(http.call_count, 3)
+        self.assertEqual([call.args[0].full_url for call in http.call_args_list[1:]], [second, second])
+        self.assertFalse(client.reads_ok[acc])
+        self.assertEqual(client.retry_counts[acc], 1)
+
+    def test_manager_transient_and_timeout_retries_share_budget(self):
+        client = self.manager_client()
+        unavailable = HTTPError(self.url, 503, 'busy', {}, io.BytesIO(b'{}'))
+        replies = [unavailable, self.page({'data': []}),
+                   URLError(TimeoutError()), self.page({'data': []}), TimeoutError()]
+        with patch.object(meta.urllib.request, 'urlopen', side_effect=replies) as http:
+            for account in ('one', 'two'):
+                client.account = account
+                self.assertEqual(client.read(self.url, {}, 'list'), [])
+            with self.assertRaisesRegex(RuntimeError, 'TimeoutError'):
+                client.read(self.url, {}, 'list')
+        self.assertEqual(http.call_count, 5)
+        self.assertEqual(client.retry_counts, {'one': 1, 'two': 1})
+
+    def test_manager_does_not_replay_writes_limits_or_other_errors(self):
+        client = self.manager_client()
+        limited = HTTPError(self.url, 400, 'limit', {},
+                            io.BytesIO(b'{"error":{"code":17,"error_subcode":2446079}}'))
+        delayed = self.page({})
+        delayed.headers = {'Retry-After': '90'}
+        delayed.read.side_effect = TimeoutError()
+        with patch.object(meta.urllib.request, 'urlopen', side_effect=[
+                TimeoutError(), limited, delayed, URLError(ConnectionRefusedError())]) as http:
+            with self.assertRaises(RuntimeError):
+                client.set_status('a', 'PAUSED')
+            with self.assertRaises(guard.MetaRateLimitError):
+                client.read(self.url, {}, 'list')
+            with self.assertRaisesRegex(RuntimeError, 'TimeoutError'):
+                client.read(self.url, {}, 'list')
+            with self.assertRaisesRegex(RuntimeError, 'URLError'):
+                client.read(self.url, {}, 'list')
+        self.assertEqual(http.call_count, 4)
+        self.assertEqual(client.retries, 0)
+
+    def test_other_clients_keep_default_timeout_and_no_timeout_retry(self):
+        with patch.object(meta.urllib.request, 'urlopen', side_effect=TimeoutError()) as http:
+            with self.assertRaises(RuntimeError):
+                self.client.read(self.url.replace('adsets', 'insights'), {}, 'insights')
+        self.assertEqual(http.call_count, 1)
+        self.assertEqual(http.call_args.kwargs['timeout'], 25)
+        self.assertEqual(self.client.retries, 0)
 
     def test_pagination_and_counts(self):
         pages = [self.page({'data': [{'id': 'a'}], 'paging': {'next': self.url+'?after=1'}}),

@@ -74,7 +74,7 @@ def send_telegram_lines(header, lines, max_chars=3800):
         send_telegram(chunk)
 
 
-client = MetaClient(ACCESS_TOKEN)
+client = MetaClient(ACCESS_TOKEN, insights_timeout=60, retry_read_timeouts=True)
 
 
 def fetch_data(endpoint, params, context=""):
@@ -191,7 +191,7 @@ def process_offers_logic(acc_id, currency, events):
             'last_2d': two_days.get(aid, zero),
         }
 
-    unknown_campaigns = set()
+    warned_campaigns = set()
 
     for aid, raw in raw_candidates.items():
         s_today = to_pln(raw['today']['s'], currency)
@@ -207,19 +207,32 @@ def process_offers_logic(acc_id, currency, events):
             continue
 
         parsed = parse_campaign_name(raw['campaign_name'])
+        tag = parsed['category']
         if not parsed['valid']:
+            # Manager needs only the category. Never infer an offer or a catalog.
+            category_only = tag in BE_PLN and not parsed['offer_id'] and not parsed['is_catalog']
             warning_key = raw['campaign_id'] or raw['campaign_name']
-            if warning_key not in unknown_campaigns:
-                unknown_campaigns.add(warning_key)
+            if warning_key not in warned_campaigns:
+                warned_campaigns.add(warning_key)
+                if category_only:
+                    title = 'Неповна назва кампанії'
+                    detail = (
+                        'На початку немає ID офера, у назві немає «ктг» або «каталог». '
+                        f'Manager перевіряє групи за категорією {tag.upper()} '
+                        f'(поріг {BE_PLN[tag]:.2f} {sym}).'
+                    )
+                else:
+                    title = 'UNKNOWN CAMPAIGN FORMAT'
+                    detail = f"{parsed['reason']}. Manager пропустив кампанію."
                 events.append(
-                    f"⚠️ <b>UNKNOWN CAMPAIGN FORMAT</b>\n"
+                    f"⚠️ <b>{title}</b>\n"
                     f"   Campaign: {esc(raw['campaign_name'] or '—')}\n"
                     f"   CID: <code>{esc(raw['campaign_id'] or '—')}</code>\n"
-                    f"   ↳ {esc(parsed['reason'])}; є активність за сьогодні/вчора, але автоматика кампанію пропустила"
+                    f"   ↳ {esc(detail)}"
                 )
-            continue
+            if not category_only:
+                continue
 
-        tag = parsed['category']
         base_cpl = BE_PLN[tag]
         target_cpl = threshold_pln(base_cpl, MANAGER_TARGET_CPL_FACTOR)
         limit_no_leads = threshold_pln(base_cpl, MANAGER_NO_LEAD_FACTOR)
